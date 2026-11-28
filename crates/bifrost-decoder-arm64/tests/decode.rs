@@ -265,3 +265,35 @@ fn decodes_vector_element_reversal_within_its_container() {
     assert_eq!(op(0x6ea0_0841), Operation::Undefined); // rev32 with 32-bit elements
     assert_eq!(op(0x4e60_1841), Operation::Undefined); // rev16 with 16-bit elements
 }
+
+#[test]
+fn rejects_reserved_vector_integer_and_element_move_forms() {
+    use bifrost_decoder_arm64::{VectorIntegerKind, VectorLogicalKind};
+
+    assert_eq!(
+        op(0x4ea2_3400), // cmgt v0.4s,v0.4s,v2.4s
+        Operation::VectorInteger {
+            dst: 0,
+            lhs: 0,
+            rhs: 2,
+            size_log2: 2,
+            full_width: true,
+            kind: VectorIntegerKind::CompareSignedGreater,
+        }
+    );
+    assert_eq!(
+        op(0x6ea0_1c61), // bit v1.16b,v3.16b,v0.16b
+        Operation::VectorLogical {
+            dst: 1,
+            lhs: 3,
+            rhs: 0,
+            full_width: true,
+            kind: VectorLogicalKind::InsertIfTrue,
+        }
+    );
+    assert_eq!(op(0x0ee0_8400), Operation::Undefined); // add with one 64-bit lane
+    assert_eq!(op(0x4ee0_9c00), Operation::Undefined); // mul v0.2d
+    assert_eq!(op(0x0e08_3c00), Operation::Undefined); // umov w0,v0.d[0]
+    assert_eq!(op(0x0e08_0c00), Operation::Undefined); // dup with one 64-bit lane
+    assert_eq!(op(0x4e20_d400), Operation::Unsupported); // fadd v0.4s stays with the FP group
+}

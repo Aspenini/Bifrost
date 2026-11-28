@@ -464,6 +464,125 @@ fn vector_element_reversal_permutes_lanes_and_clears_the_upper_half() {
     );
 }
 
+/// Packs lanes of `bits` width, lane 0 first.
+fn pack(lanes: &[u64], bits: u32) -> u128 {
+    lanes.iter().enumerate().fold(0, |vector, (lane, &value)| {
+        let mask = u128::MAX >> (128 - bits);
+        vector | ((u128::from(value) & mask) << (lane as u32 * bits))
+    })
+}
+
+#[test]
+fn vector_integer_arithmetic_comparisons_and_logic_match_on_both_backends() {
+    let words = [
+        0x4ea2_3400, // cmgt v0.4s,v0.4s,v2.4s
+        0x4e66_84a4, // add v4.8h,v5.8h,v6.8h
+        0x6ee9_8507, // sub v7.2d,v8.2d,v9.2d
+        0x2e2c_356a, // cmhi v10.8b,v11.8b,v12.8b
+        0x6eaf_6dcd, // umin v13.4s,v14.4s,v15.4s
+        0x4e32_8e30, // cmtst v16.16b,v17.16b,v18.16b
+        0x6ea0_1c61, // bit v1.16b,v3.16b,v0.16b
+        0x0e75_1e93, // bic v19.8b,v20.8b,v21.8b
+        0x6e78_1ef6, // bsl v22.16b,v23.16b,v24.16b
+        0x4eba_9f39, // mul v25.4s,v25.4s,v26.4s
+        0x4e7c_677b, // smax v27.8h,v27.8h,v28.8h
+    ];
+    run_on_both_backends(
+        &words,
+        |cpu, _| {
+            cpu.v[0] = pack(&[1, (-5i32) as u64, 7, 0], 32);
+            cpu.v[2] = pack(&[0, (-5i32) as u64, 8, u64::MAX], 32);
+            cpu.v[1] = 0x1111_1111_1111_1111_1111_1111_1111_1111;
+            cpu.v[3] = 0x2222_2222_2222_2222_2222_2222_2222_2222;
+            cpu.v[5] = pack(&[0xffff, 1, 2, 3, 4, 5, 6, 0x8000], 16);
+            cpu.v[6] = pack(&[1; 8], 16);
+            cpu.v[8] = pack(&[5, 0], 64);
+            cpu.v[9] = pack(&[7, 1], 64);
+            cpu.v[11] = (u128::MAX << 64) | pack(&[0, 1, 2, 3, 0xff, 5, 6, 7], 8);
+            cpu.v[12] = pack(&[1; 8], 8);
+            cpu.v[14] = pack(&[1, 0xffff_ffff, 5, 9], 32);
+            cpu.v[15] = pack(&[2, 3, 5, 0], 32);
+            cpu.v[17] = pack(&[1; 16], 8);
+            cpu.v[18] = pack(&[1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2], 8);
+            cpu.v[19] = u128::MAX;
+            cpu.v[20] = 0xff00_ff00_ff00_ff00;
+            cpu.v[21] = 0x0ff0_0ff0_0ff0_0ff0;
+            cpu.v[22] = 0xffff_0000_ffff_0000_ffff_0000_ffff_0000;
+            cpu.v[23] = 0xaaaa_aaaa_aaaa_aaaa_aaaa_aaaa_aaaa_aaaa;
+            cpu.v[24] = 0x5555_5555_5555_5555_5555_5555_5555_5555;
+            cpu.v[25] = pack(&[3, 0x1_0000, 0xffff_ffff, 7], 32);
+            cpu.v[26] = pack(&[5, 0x1_0000, 2, 0], 32);
+            cpu.v[27] = pack(&[0xffff, 5, 0x8000, 0x7fff], 16);
+            cpu.v[28] = pack(&[1, (-5i16) as u64, 0x7fff, 0x8000], 16);
+        },
+        |cpu, _| {
+            assert_eq!(cpu.v[0], pack(&[u64::MAX, 0, 0, u64::MAX], 32));
+            assert_eq!(cpu.v[4], pack(&[0, 2, 3, 4, 5, 6, 7, 0x8001], 16));
+            assert_eq!(cpu.v[7], pack(&[(-2i64) as u64, u64::MAX], 64));
+            assert_eq!(cpu.v[10], 0xffff_ffff_ffff_0000);
+            assert_eq!(cpu.v[13], pack(&[1, 3, 5, 0], 32));
+            assert_eq!(
+                cpu.v[16],
+                pack(
+                    &[
+                        0xff, 0, 0xff, 0, 0xff, 0, 0xff, 0, 0xff, 0, 0xff, 0, 0xff, 0, 0xff, 0
+                    ],
+                    8
+                )
+            );
+            assert_eq!(
+                cpu.v[1],
+                pack(&[0x2222_2222, 0x1111_1111, 0x1111_1111, 0x2222_2222], 32)
+            );
+            assert_eq!(cpu.v[19], 0xf000_f000_f000_f000);
+            assert_eq!(cpu.v[22], 0xaaaa_5555_aaaa_5555_aaaa_5555_aaaa_5555);
+            assert_eq!(cpu.v[25], pack(&[15, 0, 0xffff_fffe, 0], 32));
+            assert_eq!(cpu.v[27], pack(&[1, 5, 0x7fff, 0x7fff], 16));
+        },
+    );
+}
+
+#[test]
+fn vector_element_moves_duplicate_insert_and_extract_lanes() {
+    let words = [
+        0x4e04_0400, // dup v0.4s,v0.s[0]
+        0x0e04_0d01, // dup v1.2s,w8
+        0x4e08_0d22, // dup v2.2d,x9
+        0x4e0c_1fe3, // mov v3.s[1],wzr
+        0x0e0e_3c8a, // umov w10,v4.h[3]
+        0x4e03_2c8b, // smov x11,v4.b[1]
+        0x5e14_04c5, // mov s5,v6.s[2]
+        0x4e18_3ccc, // mov x12,v6.d[1]
+        0x0e0e_2c8d, // smov w13,v4.h[3]
+    ];
+    run_on_both_backends(
+        &words,
+        |cpu, _| {
+            cpu.v.fill(u128::MAX);
+            cpu.v[0] = pack(&[0x1111_1111, 2, 3, 4], 32);
+            cpu.v[4] = 0x8001_0000_0000_8000;
+            cpu.v[6] = pack(&[1, 2, 0x0303_0303, 4], 32);
+            cpu.x[8] = 0xdead_beef_1234_5678;
+            cpu.x[9] = 0xaaaa_bbbb_cccc_dddd;
+            cpu.x[10..14].fill(u64::MAX);
+        },
+        |cpu, _| {
+            assert_eq!(cpu.v[0], pack(&[0x1111_1111; 4], 32));
+            assert_eq!(cpu.v[1], pack(&[0x1234_5678; 2], 32));
+            assert_eq!(cpu.v[2], pack(&[0xaaaa_bbbb_cccc_dddd; 2], 64));
+            assert_eq!(
+                cpu.v[3],
+                pack(&[0xffff_ffff, 0, 0xffff_ffff, 0xffff_ffff], 32)
+            );
+            assert_eq!(cpu.x[10], 0x8001);
+            assert_eq!(cpu.x[11], 0xffff_ffff_ffff_ff80);
+            assert_eq!(cpu.v[5], 0x0303_0303);
+            assert_eq!(cpu.x[12], 0x0000_0004_0303_0303);
+            assert_eq!(cpu.x[13], 0xffff_8001);
+        },
+    );
+}
+
 #[test]
 fn vector_pair_transfers_preserve_all_bits_and_fault_before_writeback() {
     let execute = |#[allow(unused_variables)] jit: bool, crossing_page: bool| {

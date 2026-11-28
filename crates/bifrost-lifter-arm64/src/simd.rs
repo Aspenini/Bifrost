@@ -116,6 +116,180 @@ pub(super) fn lift(ir: &mut Builder, instruction: DecodedInstruction) -> Option<
             });
             ir.next(next)
         }
+        Operation::VectorInteger {
+            dst,
+            lhs,
+            rhs,
+            size_log2,
+            full_width,
+            kind,
+        } => {
+            let ty = [Type::I8, Type::I16, Type::I32, Type::I64][usize::from(size_log2)];
+            let ones = u64::MAX >> (64 - (8 << size_log2));
+            let lhs = read_vector(ir, lhs);
+            let rhs = read_vector(ir, rhs);
+            let lanes = (if full_width { 16 } else { 8 }) >> size_log2;
+            let mut vector = ir.value(|out| Op::Const {
+                out,
+                ty: Type::V128,
+                bits: 0,
+            });
+            for lane in 0..lanes {
+                let mut extract = |vector| {
+                    ir.value(|out| Op::VectorExtract {
+                        out,
+                        vector,
+                        lane,
+                        ty,
+                    })
+                };
+                let a = extract(lhs);
+                let b = extract(rhs);
+                let value = vector_integer_lane(ir, kind, a, b, ty, ones);
+                vector = ir.value(|out| Op::VectorInsert {
+                    out,
+                    vector,
+                    lane,
+                    value,
+                });
+            }
+            ir.emit(Op::WriteRegister {
+                register: Register::Arm64(Arm64Reg::V(dst)),
+                value: vector,
+            });
+            ir.next(next)
+        }
+        Operation::VectorLogical {
+            dst,
+            lhs,
+            rhs,
+            full_width,
+            kind,
+        } => {
+            let destination = read_vector(ir, dst);
+            let lhs = read_vector(ir, lhs);
+            let rhs = read_vector(ir, rhs);
+            let mut vector = ir.value(|out| Op::Const {
+                out,
+                ty: Type::V128,
+                bits: 0,
+            });
+            for half in 0..if full_width { 2 } else { 1 } {
+                let mut extract = |vector| {
+                    ir.value(|out| Op::VectorExtract {
+                        out,
+                        vector,
+                        lane: half,
+                        ty: Type::I64,
+                    })
+                };
+                let d = extract(destination);
+                let a = extract(lhs);
+                let b = extract(rhs);
+                let value = vector_logical_half(ir, kind, d, a, b);
+                vector = ir.value(|out| Op::VectorInsert {
+                    out,
+                    vector,
+                    lane: half,
+                    value,
+                });
+            }
+            ir.emit(Op::WriteRegister {
+                register: Register::Arm64(Arm64Reg::V(dst)),
+                value: vector,
+            });
+            ir.next(next)
+        }
+        Operation::VectorDuplicate {
+            dst,
+            source,
+            size_log2,
+            lanes,
+        } => {
+            let value = match source {
+                ElementSource::Lane { vector, lane } => {
+                    let source = read_vector(ir, vector);
+                    let mapping = vec![Some((0, lane)); usize::from(lanes)];
+                    permute_lanes(ir, &[source], size_log2, &mapping)
+                }
+                ElementSource::General(reg) => {
+                    let ty = [Type::I8, Type::I16, Type::I32, Type::I64][usize::from(size_log2)];
+                    let scalar = ir.read(reg);
+                    let scalar = ir.cast(scalar, ty);
+                    let mut vector = ir.value(|out| Op::Const {
+                        out,
+                        ty: Type::V128,
+                        bits: 0,
+                    });
+                    for lane in 0..lanes {
+                        vector = ir.value(|out| Op::VectorInsert {
+                            out,
+                            vector,
+                            lane,
+                            value: scalar,
+                        });
+                    }
+                    vector
+                }
+            };
+            ir.emit(Op::WriteRegister {
+                register: Register::Arm64(Arm64Reg::V(dst)),
+                value,
+            });
+            ir.next(next)
+        }
+        Operation::InsertGeneral {
+            dst,
+            lane,
+            src,
+            size_log2,
+        } => {
+            let ty = [Type::I8, Type::I16, Type::I32, Type::I64][usize::from(size_log2)];
+            let vector = read_vector(ir, dst);
+            let value = ir.read(src);
+            let value = ir.cast(value, ty);
+            let value = ir.value(|out| Op::VectorInsert {
+                out,
+                vector,
+                lane,
+                value,
+            });
+            ir.emit(Op::WriteRegister {
+                register: Register::Arm64(Arm64Reg::V(dst)),
+                value,
+            });
+            ir.next(next)
+        }
+        Operation::ExtractToGeneral {
+            dst,
+            src,
+            lane,
+            size_log2,
+            signed,
+            word,
+        } => {
+            let ty = [Type::I8, Type::I16, Type::I32, Type::I64][usize::from(size_log2)];
+            let vector = read_vector(ir, src);
+            let value = ir.value(|out| Op::VectorExtract {
+                out,
+                vector,
+                lane,
+                ty,
+            });
+            let value = ir.cast(value, Type::I64);
+            let value = if signed {
+                let value = ir.extend_register(value, 8u8 << size_log2, true);
+                if word {
+                    ir.with_immediate(IntOp::And, value, u64::from(u32::MAX))
+                } else {
+                    value
+                }
+            } else {
+                value
+            };
+            ir.write(dst, value);
+            ir.next(next)
+        }
         Operation::VectorReverse {
             dst,
             src,
@@ -530,4 +704,102 @@ fn permute_lanes(
         });
     }
     vector
+}
+
+fn read_vector(ir: &mut Builder, vector: u8) -> ValueId {
+    let register = Register::Arm64(Arm64Reg::V(vector));
+    ir.value(|out| Op::ReadRegister { out, register })
+}
+
+/// One lane of a vector integer operation. Comparison results are all ones or zero.
+fn vector_integer_lane(
+    ir: &mut Builder,
+    kind: VectorIntegerKind,
+    a: ValueId,
+    b: ValueId,
+    ty: Type,
+    ones: u64,
+) -> ValueId {
+    use VectorIntegerKind::*;
+    let select = |ir: &mut Builder, condition, yes, no| {
+        ir.value(|out| Op::Select {
+            out,
+            condition,
+            yes,
+            no,
+        })
+    };
+    let compare = |ir: &mut Builder, predicate, lhs, rhs| ir.compare(predicate, lhs, rhs);
+    match kind {
+        Add => ir.binary(IntOp::Add, a, b),
+        Subtract => ir.binary(IntOp::Sub, a, b),
+        Multiply => ir.binary(IntOp::Mul, a, b),
+        SignedMaximum | SignedMinimum | UnsignedMaximum | UnsignedMinimum => {
+            let predicate = if matches!(kind, SignedMaximum | SignedMinimum) {
+                IntPredicate::SignedLt
+            } else {
+                IntPredicate::UnsignedLt
+            };
+            let less = compare(ir, predicate, a, b);
+            if matches!(kind, SignedMaximum | UnsignedMaximum) {
+                select(ir, less, b, a)
+            } else {
+                select(ir, less, a, b)
+            }
+        }
+        _ => {
+            let condition = match kind {
+                CompareEqual => compare(ir, IntPredicate::Eq, a, b),
+                CompareSignedGreater => compare(ir, IntPredicate::SignedLt, b, a),
+                CompareSignedGreaterOrEqual => compare(ir, IntPredicate::SignedLe, b, a),
+                CompareUnsignedHigher => compare(ir, IntPredicate::UnsignedLt, b, a),
+                CompareUnsignedHigherOrSame => compare(ir, IntPredicate::UnsignedLe, b, a),
+                _ => {
+                    let common = ir.binary(IntOp::And, a, b);
+                    let zero = ir.constant(ty, 0);
+                    compare(ir, IntPredicate::Ne, common, zero)
+                }
+            };
+            let set = ir.constant(ty, ones);
+            let clear = ir.constant(ty, 0);
+            select(ir, condition, set, clear)
+        }
+    }
+}
+
+/// One 64-bit half of a vector bitwise operation. `d` is the destination's current value.
+fn vector_logical_half(
+    ir: &mut Builder,
+    kind: VectorLogicalKind,
+    d: ValueId,
+    a: ValueId,
+    b: ValueId,
+) -> ValueId {
+    use VectorLogicalKind::*;
+    fn not(ir: &mut Builder, value: ValueId) -> ValueId {
+        ir.with_immediate(IntOp::Xor, value, u64::MAX)
+    }
+    // Takes `yes` bits where `mask` is set and `no` bits elsewhere.
+    fn blend(ir: &mut Builder, mask: ValueId, yes: ValueId, no: ValueId) -> ValueId {
+        let inverted = not(ir, mask);
+        let yes = ir.binary(IntOp::And, yes, mask);
+        let no = ir.binary(IntOp::And, no, inverted);
+        ir.binary(IntOp::Or, yes, no)
+    }
+    match kind {
+        And => ir.binary(IntOp::And, a, b),
+        AndNot => {
+            let b = not(ir, b);
+            ir.binary(IntOp::And, a, b)
+        }
+        Or => ir.binary(IntOp::Or, a, b),
+        OrNot => {
+            let b = not(ir, b);
+            ir.binary(IntOp::Or, a, b)
+        }
+        ExclusiveOr => ir.binary(IntOp::Xor, a, b),
+        Select => blend(ir, d, a, b),
+        InsertIfTrue => blend(ir, b, a, d),
+        InsertIfFalse => blend(ir, b, d, a),
+    }
 }

@@ -62,6 +62,50 @@ pub enum FloatBinaryKind {
     MinimumNumber,
 }
 
+/// Lane-wise integer operations from the vector three-same group.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum VectorIntegerKind {
+    Add,
+    Subtract,
+    Multiply,
+    /// Comparisons write all ones to a lane where the comparison holds and zero otherwise.
+    CompareEqual,
+    CompareSignedGreater,
+    CompareSignedGreaterOrEqual,
+    CompareUnsignedHigher,
+    CompareUnsignedHigherOrSame,
+    /// CMTST sets a lane when the two lanes share a set bit.
+    CompareTest,
+    SignedMaximum,
+    SignedMinimum,
+    UnsignedMaximum,
+    UnsignedMinimum,
+}
+
+/// Bitwise operations from the vector three-same group. The insert forms also read the
+/// destination register.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum VectorLogicalKind {
+    And,
+    AndNot,
+    Or,
+    OrNot,
+    ExclusiveOr,
+    /// BSL selects bits from the first source where the destination is set.
+    Select,
+    /// BIT inserts first-source bits where the second source is set.
+    InsertIfTrue,
+    /// BIF inserts first-source bits where the second source is clear.
+    InsertIfFalse,
+}
+
+/// The source of a DUP or scalar element move.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ElementSource {
+    Lane { vector: u8, lane: u8 },
+    General(Reg),
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct FloatBinary {
     pub dst: u8,
@@ -485,6 +529,45 @@ pub enum Operation {
         dst: u8,
         src: u8,
         full_width: bool,
+    },
+    VectorInteger {
+        dst: u8,
+        lhs: u8,
+        rhs: u8,
+        size_log2: u8,
+        full_width: bool,
+        kind: VectorIntegerKind,
+    },
+    VectorLogical {
+        dst: u8,
+        lhs: u8,
+        rhs: u8,
+        full_width: bool,
+        kind: VectorLogicalKind,
+    },
+    /// DUP copies one element to `lanes` destination lanes and clears the rest. Scalar DUP
+    /// (MOV from an element) uses one lane.
+    VectorDuplicate {
+        dst: u8,
+        source: ElementSource,
+        size_log2: u8,
+        lanes: u8,
+    },
+    /// INS from a general-purpose register preserves the other destination lanes.
+    InsertGeneral {
+        dst: u8,
+        lane: u8,
+        src: Reg,
+        size_log2: u8,
+    },
+    /// UMOV and SMOV copy an element to a W or X register.
+    ExtractToGeneral {
+        dst: Reg,
+        src: u8,
+        lane: u8,
+        size_log2: u8,
+        signed: bool,
+        word: bool,
     },
     /// REV16, REV32 and REV64 reverse the elements within each container.
     VectorReverse {

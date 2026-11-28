@@ -15,8 +15,9 @@ use bifrost_core::{
     GuestIsa, GuestMemoryRead, GuestOs, GuestTarget, TargetError,
 };
 use bifrost_decoder_arm64::{
-    AddressExtend, Bitfield, ConditionalElse, DecodeError, DecodedInstruction, Logical, Operand,
-    Operation, PairAddressing, Reg, RegisterShift, decode, fetch,
+    AddressExtend, Bitfield, ConditionalElse, DecodeError, DecodedInstruction, ElementSource,
+    Logical, Operand, Operation, PairAddressing, Reg, RegisterShift, VectorIntegerKind,
+    VectorLogicalKind, decode, fetch,
 };
 use bifrost_ir::*;
 use std::fmt;
