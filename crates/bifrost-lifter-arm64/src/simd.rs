@@ -185,6 +185,36 @@ pub(super) fn lift(ir: &mut Builder, instruction: DecodedInstruction) -> Option<
             }
             ir.next(next)
         }
+        Operation::FloatConditionalSelect {
+            dst,
+            lhs,
+            rhs,
+            condition,
+            double,
+        } => {
+            let ty = if double { Type::I64 } else { Type::I32 };
+            let mut scalar = |vector| {
+                let register = Register::Arm64(Arm64Reg::V(vector));
+                let value = ir.value(|out| Op::ReadRegister { out, register });
+                ir.value(|out| Op::VectorLow { out, value, ty })
+            };
+            let yes = scalar(lhs);
+            let no = scalar(rhs);
+            let condition = ir.condition(condition);
+            let value = ir.value(|out| Op::Select {
+                out,
+                condition,
+                yes,
+                no,
+            });
+            // Scalar FP writes clear the rest of the destination vector.
+            let value = ir.value(|out| Op::VectorFromLow { out, value });
+            ir.emit(Op::WriteRegister {
+                register: Register::Arm64(Arm64Reg::V(dst)),
+                value,
+            });
+            ir.next(next)
+        }
         Operation::MoveFloatRegister { dst, src, double } => {
             let ty = if double { Type::I64 } else { Type::I32 };
             let source = Register::Arm64(Arm64Reg::V(src));

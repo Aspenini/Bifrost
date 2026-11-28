@@ -442,6 +442,14 @@ pub enum Operation {
         immediate: u8,
         double: bool,
     },
+    /// FCSEL copies the first S/D source when the condition holds and the second otherwise.
+    FloatConditionalSelect {
+        dst: u8,
+        lhs: u8,
+        rhs: u8,
+        condition: u8,
+        double: bool,
+    },
     MoveFloatRegister {
         dst: u8,
         src: u8,

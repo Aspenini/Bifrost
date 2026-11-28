@@ -191,3 +191,18 @@ fn decodes_fixed_point_conversions_with_their_fraction_bits() {
     assert_eq!(op(0x1e18_7c00), Operation::Undefined); // fcvtzs w0,s0,#33
     assert_eq!(op(0x1ed8_e049), Operation::Unsupported); // fcvtzs w9,h2,#8
 }
+
+#[test]
+fn decodes_float_conditional_select_but_not_half_precision() {
+    assert_eq!(
+        op(0x1e21_cc61), // fcsel s1,s3,s1,gt
+        Operation::FloatConditionalSelect {
+            dst: 1,
+            lhs: 3,
+            rhs: 1,
+            condition: 12,
+            double: false,
+        }
+    );
+    assert_eq!(op(0x1ee1_cc61), Operation::Unsupported); // fcsel h1,h3,h1,gt
+}

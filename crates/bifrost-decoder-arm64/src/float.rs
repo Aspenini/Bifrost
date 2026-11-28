@@ -47,6 +47,15 @@ pub(super) fn decode(word: u32) -> Option<Operation> {
             }),
         }));
     }
+    if word & 0xffa0_0c00 == 0x1e20_0c00 {
+        return Some(Operation::FloatConditionalSelect {
+            dst: (word & 31) as u8,
+            lhs: ((word >> 5) & 31) as u8,
+            rhs: ((word >> 16) & 31) as u8,
+            condition: ((word >> 12) & 15) as u8,
+            double: word & (1 << 22) != 0,
+        });
+    }
     if word & 0xffa0_fc07 == 0x1e20_2000 {
         let rhs = ((word >> 16) & 31) as u8;
         let zero = word & 8 != 0;

@@ -371,6 +371,33 @@ fn fixed_point_conversions_match_on_both_backends() {
 }
 
 #[test]
+fn float_conditional_select_copies_one_source_and_clears_upper_bits() {
+    let words = [
+        0x1e21_cc61, // fcsel s1,s3,s1,gt (false while Z is set)
+        0x1e20_5c20, // fcsel s0,s1,s0,pl
+        0x1e64_0c62, // fcsel d2,d3,d4,eq
+        0x1e67_fcc5, // fcsel d5,d6,d7,nv (NV selects the first source like AL)
+    ];
+    run_on_both_backends(
+        &words,
+        |cpu| {
+            cpu.v.fill(u128::MAX);
+            cpu.v[1] = u128::from(1.0f32.to_bits()) | (u128::MAX << 32);
+            cpu.v[3] = u128::from(2.0f64.to_bits()) | (u128::MAX << 64);
+            cpu.v[6] = u128::from(6.0f64.to_bits());
+            cpu.nzcv = 0x4000_0000;
+        },
+        |cpu| {
+            assert_eq!(cpu.v[1], u128::from(1.0f32.to_bits()));
+            assert_eq!(cpu.v[0], u128::from(1.0f32.to_bits()));
+            assert_eq!(cpu.v[2], u128::from(2.0f64.to_bits()));
+            assert_eq!(cpu.v[5], u128::from(6.0f64.to_bits()));
+            assert_eq!(cpu.nzcv, 0x4000_0000);
+        },
+    );
+}
+
+#[test]
 fn vector_pair_transfers_preserve_all_bits_and_fault_before_writeback() {
     let execute = |#[allow(unused_variables)] jit: bool, crossing_page: bool| {
         let words = if crossing_page {
