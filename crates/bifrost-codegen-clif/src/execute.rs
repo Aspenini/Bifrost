@@ -4,7 +4,7 @@ use bifrost_core::{
     GuestThreadId, MemoryError,
 };
 use bifrost_host::jit::{ExecutableImage, JitMemoryManager};
-use bifrost_ir::CodeSpan;
+use bifrost_ir::{CodeSpan, HelperFailure, HelperId, NoHelpers, StateHelpers};
 use std::{
     any::Any,
     ffi::c_void,
@@ -28,6 +28,7 @@ struct Frame {
     helper_vectors: [u8; 32],
     fpcr: u64,
     fpsr: u64,
+    fault_pc: u64,
 }
 
 const _: () = {
@@ -42,7 +43,69 @@ const _: () = {
     assert!(offset_of!(Frame, helper_vectors) == lower::HELPER_VECTORS as usize);
     assert!(offset_of!(Frame, fpcr) == lower::FPCR as usize);
     assert!(offset_of!(Frame, fpsr) == lower::FPSR as usize);
+    assert!(offset_of!(Frame, fault_pc) == lower::FAULT_PC as usize);
 };
+
+impl Frame {
+    fn new(pc: GuestAddress) -> Self {
+        Self {
+            general: [0; 32],
+            flags: 0,
+            next_pc: pc.0,
+            detail: 0,
+            helper_value: 0,
+            helper_high: 0,
+            tpidr: 0,
+            tpidrro: 0,
+            vectors: 0,
+            helper_vectors: [0; 32],
+            fpcr: 0,
+            fpsr: 0,
+            fault_pc: pc.0,
+        }
+    }
+
+    /// Copies the modeled registers in. ARM64 vectors stay in `cpu`, addressed by the frame.
+    fn load(&mut self, cpu: &mut CpuState) -> Result<(), ExecutionError> {
+        match cpu {
+            CpuState::X86_64(state) => {
+                self.general[..16].copy_from_slice(&state.gpr);
+                self.flags = state.rflags;
+            }
+            CpuState::AArch64(state) => {
+                self.general[..31].copy_from_slice(&state.x);
+                self.general[31] = state.sp.0;
+                self.flags = u64::from(state.nzcv);
+                self.tpidr = state.tpidr_el0.0;
+                self.tpidrro = state.tpidrro_el0.0;
+                self.vectors = state.v.as_mut_ptr() as usize as u64;
+                self.fpcr = u64::from(state.fpcr);
+                self.fpsr = u64::from(state.fpsr);
+            }
+            _ => return Err(ExecutionError::WrongGuestIsa),
+        }
+        Ok(())
+    }
+
+    /// Copies the modeled registers back out, except the read-only thread pointer.
+    fn store(&self, cpu: &mut CpuState) {
+        match cpu {
+            CpuState::X86_64(state) => {
+                state.gpr.copy_from_slice(&self.general[..16]);
+                state.rflags = self.flags;
+            }
+            CpuState::AArch64(state) => {
+                state.x.copy_from_slice(&self.general[..31]);
+                state.sp = GuestAddress(self.general[31]);
+                state.nzcv = self.flags as u32;
+                state.tpidr_el0 = GuestAddress(self.tpidr);
+                state.fpcr = self.fpcr as u32;
+                state.fpsr = self.fpsr as u32;
+            }
+            _ => {}
+        }
+    }
+}
 
 type Helper = unsafe extern "C" fn(*mut Frame, *mut c_void, u64, u64, u32) -> u32;
 type Entry = unsafe extern "C" fn(*mut Frame, *mut c_void, Helper) -> u32;
@@ -51,12 +114,20 @@ pub struct PublishedBlock<Image> {
     image: Image,
     guest: CodeSpan,
     guest_isa: GuestIsa,
+    pcs: Box<[GuestAddress]>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum BlockExit {
     Dispatch(GuestAddress),
     Fault(GuestFault),
+    /// The block requested a runtime service. The thread PC is `pc`.
+    Service {
+        pc: GuestAddress,
+        code: u32,
+        data: u64,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -69,6 +140,10 @@ pub enum ExecutionError {
     },
     Memory(MemoryError),
     InvalidExit,
+    Helper {
+        pc: GuestAddress,
+        failure: HelperFailure,
+    },
 }
 
 impl fmt::Display for ExecutionError {
@@ -82,6 +157,7 @@ impl fmt::Display for ExecutionError {
             ),
             Self::Memory(error) => error.fmt(f),
             Self::InvalidExit => f.write_str("invalid machine-code exit"),
+            Self::Helper { pc, failure } => write!(f, "{failure} at guest PC {:#x}", pc.0),
         }
     }
 }
@@ -89,6 +165,7 @@ impl std::error::Error for ExecutionError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Memory(error) => Some(error),
+            Self::Helper { failure, .. } => Some(failure),
             _ => None,
         }
     }
@@ -103,16 +180,36 @@ impl MachineCode {
             image: manager.publish(&self.bytes)?,
             guest: self.guest,
             guest_isa: self.guest_isa,
+            pcs: self.pcs.clone().into_boxed_slice(),
         })
     }
 }
 
 impl<Image: ExecutableImage> PublishedBlock<Image> {
+    /// The guest PCs of the block's instructions in execution order.
+    pub fn guest_pcs(&self) -> &[GuestAddress] {
+        &self.pcs
+    }
+
     /// Enters only code emitted by this crate, supplying a live frame and runtime helper.
+    /// `Op::Helper` operations fail with [`ExecutionError::Helper`].
     pub fn run(
         &self,
         thread: &mut GuestThread,
         memory: &mut dyn GuestMemory,
+    ) -> Result<BlockExit, ExecutionError> {
+        self.run_with_helpers(thread, memory, &NoHelpers)
+    }
+
+    /// Like [`PublishedBlock::run`], resolving `Op::Helper` operations through `helpers`.
+    ///
+    /// On a fault, service request or helper failure, the thread PC is the PC of the guest
+    /// instruction that stopped the block, and the effects of earlier instructions remain.
+    pub fn run_with_helpers(
+        &self,
+        thread: &mut GuestThread,
+        memory: &mut dyn GuestMemory,
+        helpers: &dyn StateHelpers,
     ) -> Result<BlockExit, ExecutionError> {
         if thread.cpu.isa() != self.guest_isa {
             return Err(ExecutionError::WrongGuestIsa);
@@ -127,42 +224,21 @@ impl<Image: ExecutableImage> PublishedBlock<Image> {
                 actual: pc,
             });
         }
-        let mut frame = Frame {
-            general: [0; 32],
-            flags: 0,
-            next_pc: pc.0,
-            detail: 0,
-            helper_value: 0,
-            helper_high: 0,
-            tpidr: 0,
-            tpidrro: 0,
-            vectors: 0,
-            helper_vectors: [0; 32],
-            fpcr: 0,
-            fpsr: 0,
-        };
-        match &mut thread.cpu {
-            CpuState::X86_64(state) => {
-                frame.general[..16].copy_from_slice(&state.gpr);
-                frame.flags = state.rflags;
-            }
-            CpuState::AArch64(state) => {
-                frame.general[..31].copy_from_slice(&state.x);
-                frame.general[31] = state.sp.0;
-                frame.flags = u64::from(state.nzcv);
-                frame.tpidr = state.tpidr_el0.0;
-                frame.tpidrro = state.tpidrro_el0.0;
-                frame.vectors = state.v.as_mut_ptr() as usize as u64;
-                frame.fpcr = u64::from(state.fpcr);
-                frame.fpsr = u64::from(state.fpsr);
-            }
-            _ => return Err(ExecutionError::WrongGuestIsa),
-        }
+        let thread_id = thread.id;
+        let mut frame = Frame::new(pc);
+        // Generated code and state helpers reach the CPU state through this pointer while the
+        // call runs. A state helper reloads the frame, including the vector pointer, after it
+        // returns.
+        let cpu: *mut CpuState = &mut thread.cpu;
+        // SAFETY: `cpu` points to the uniquely borrowed thread state for this call.
+        frame.load(unsafe { &mut *cpu })?;
         let mut context = MemoryContext {
             memory,
             isa: self.guest_isa,
             pc,
-            thread: thread.id,
+            thread: thread_id,
+            cpu,
+            helpers,
             failure: None,
         };
         // SAFETY: Only this crate can construct MachineCode. The unsafe manager contract ensures
@@ -177,26 +253,25 @@ impl<Image: ExecutableImage> PublishedBlock<Image> {
                 run_helper,
             )
         };
-        match &mut thread.cpu {
-            CpuState::X86_64(state) => {
-                state.gpr.copy_from_slice(&frame.general[..16]);
-                state.rflags = frame.flags;
-            }
-            CpuState::AArch64(state) => {
-                state.x.copy_from_slice(&frame.general[..31]);
-                state.sp = GuestAddress(frame.general[31]);
-                state.nzcv = frame.flags as u32;
-                state.tpidr_el0 = GuestAddress(frame.tpidr);
-                state.fpcr = frame.fpcr as u32;
-                state.fpsr = frame.fpsr as u32;
-            }
-            _ => return Err(ExecutionError::WrongGuestIsa),
+        let failure = context.failure.take();
+        frame.store(&mut thread.cpu);
+        if i64::from(status) == lower::DISPATCH {
+            let next = GuestAddress(frame.next_pc);
+            thread.cpu.set_pc(next);
+            return Ok(BlockExit::Dispatch(next));
         }
+        let stopped = GuestAddress(frame.fault_pc);
+        if !self.pcs.contains(&stopped) {
+            return Err(ExecutionError::InvalidExit);
+        }
+        thread.cpu.set_pc(stopped);
         let (class, access) = match i64::from(status) {
-            lower::DISPATCH => {
-                let next = GuestAddress(frame.next_pc);
-                thread.cpu.set_pc(next);
-                return Ok(BlockExit::Dispatch(next));
+            lower::SERVICE => {
+                return Ok(BlockExit::Service {
+                    pc: stopped,
+                    code: frame.detail as u32,
+                    data: frame.helper_value,
+                });
             }
             lower::NONCANONICAL => (
                 FaultClass::NonCanonicalAddress,
@@ -212,17 +287,23 @@ impl<Image: ExecutableImage> PublishedBlock<Image> {
                 FaultClass::Alignment,
                 Some((GuestAddress(frame.detail), AccessKind::Write)),
             ),
-            lower::HELPER_FAILED => match context.failure {
+            lower::HELPER_FAILED => match failure {
                 Some(HelperError::Guest(fault)) => (fault.class, fault.memory_access),
                 Some(HelperError::Memory(error)) => return Err(ExecutionError::Memory(error)),
+                Some(HelperError::State(failure)) => {
+                    return Err(ExecutionError::Helper {
+                        pc: stopped,
+                        failure,
+                    });
+                }
                 Some(HelperError::Panic(payload)) => resume_unwind(payload),
                 None => return Err(ExecutionError::InvalidExit),
             },
             _ => return Err(ExecutionError::InvalidExit),
         };
         let fault = GuestFault {
-            pc,
-            thread: thread.id,
+            pc: stopped,
+            thread: thread_id,
             class,
             memory_access: access,
         };
@@ -234,14 +315,18 @@ impl<Image: ExecutableImage> PublishedBlock<Image> {
 struct MemoryContext<'a> {
     memory: &'a mut dyn GuestMemory,
     isa: GuestIsa,
+    /// The block entry PC. The runner reports faults at the stopping instruction instead.
     pc: GuestAddress,
     thread: GuestThreadId,
+    cpu: *mut CpuState,
+    helpers: &'a dyn StateHelpers,
     failure: Option<HelperError>,
 }
 
 enum HelperError {
     Guest(GuestFault),
     Memory(MemoryError),
+    State(HelperFailure),
     Panic(Box<dyn Any + Send>),
 }
 
@@ -267,6 +352,9 @@ unsafe extern "C" fn run_helper(
                 (address as i64).wrapping_div(value as i64) as u64
             };
             return 0;
+        }
+        _ if options & lower::STATE_HELPER != 0 => {
+            return context.state_helper(frame, HelperId(options as u16), address, value);
         }
         _ => {}
     }
@@ -297,6 +385,32 @@ unsafe extern "C" fn run_helper(
 }
 
 impl MemoryContext<'_> {
+    /// Synchronizes the frame with the thread state around one state helper call.
+    fn state_helper(&mut self, frame: &mut Frame, helper: HelperId, data: u64, pc: u64) -> u32 {
+        let cpu = self.cpu;
+        let helpers = self.helpers;
+        let call = catch_unwind(AssertUnwindSafe(|| {
+            // SAFETY: Generated code is suspended in this call, and the pointer refers to the
+            // thread state that `run_with_helpers` borrows uniquely for its whole duration.
+            let cpu = unsafe { &mut *cpu };
+            frame.store(cpu);
+            let result = helpers.call(helper, data, GuestAddress(pc), cpu);
+            frame.load(cpu).expect("the block ISA was checked on entry");
+            result
+        }));
+        match call {
+            Ok(Ok(())) => 0,
+            Ok(Err(failure)) => {
+                self.failure = Some(HelperError::State(failure));
+                1
+            }
+            Err(payload) => {
+                self.failure = Some(HelperError::Panic(payload));
+                1
+            }
+        }
+    }
+
     fn access(
         &mut self,
         address: GuestAddress,

@@ -10,6 +10,20 @@ const MAX_CALLBACK_DEPTH: u8 = 8;
 pub trait BridgeBackend {
     type Error: std::error::Error + Send + Sync + 'static;
     fn step(&mut self, thread: &mut GuestThread) -> Result<ExitReason, Self::Error>;
+
+    /// Runs at least one and at most `limit` guest instructions from the thread PC, stopping at
+    /// the first exit other than an internal dispatch. Returns the exit and the number of
+    /// instructions that completed. The bridge intercepts registered entries only between
+    /// these runs, so a backend must end a run at every control transfer.
+    fn run_block(
+        &mut self,
+        thread: &mut GuestThread,
+        limit: u64,
+    ) -> Result<(ExitReason, u64), Self::Error> {
+        let _ = limit;
+        self.step(thread).map(|exit| (exit, 1))
+    }
+
     fn memory(&mut self) -> &mut dyn GuestMemory;
 }
 
@@ -84,13 +98,15 @@ impl<'a, B: BridgeBackend> BridgeExecutor<'a, B> {
         if *remaining == 0 {
             return Ok(ExitReason::BudgetExhausted);
         }
-        *remaining -= 1;
         if !self.registry.contains(thread.cpu.pc()) {
-            return self
+            let (exit, executed) = self
                 .backend
-                .step(thread)
-                .map_err(|error| BridgeError::Backend(Box::new(error)));
+                .run_block(thread, *remaining)
+                .map_err(|error| BridgeError::Backend(Box::new(error)))?;
+            *remaining = remaining.saturating_sub(executed.max(1));
+            return Ok(exit);
         }
+        *remaining -= 1;
 
         let mut call = self
             .registry

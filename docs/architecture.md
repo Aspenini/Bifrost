@@ -4,4 +4,16 @@ Consumers can select the core state, IR, memory, codegen, scheduling, or host tr
 
 `bifrost-core` has no library dependencies. IR, memory, and host contracts depend on core. Codegen consumes verified IR, while the executor contract works with guest thread state. The x86-64 decoder and lifter are independent of the interpreter. The raw SDK composes the frontend and interpreter through additive runtime features. Capability reporting tracks compilation, implementation, host availability and validation independently.
 
-See [ADR 0001](adr/0001-public-traits.md) for contract decisions and [IR v1](ir-spec.md) for the current verifier rules.
+## Raw execution pipeline
+
+1. **Decode.** `bifrost-decoder-x86` wraps iced-x86 for the documented subset. `bifrost-decoder-arm64` decodes A64 words by instruction class: system, SIMD, floating point, integer, memory and branch.
+2. **Lift.** Each lifter turns one decoded instruction into a single-block IR function. `lift_block_limited` joins fall-through instructions into one straight-line block with `BlockBuilder`. The ARM64 lifter is split by the same classes, and its `Builder` emits the shared operation patterns.
+3. **Verify.** `IrFunction::verify` checks types, guards, PC order and exits, and returns an immutable view that backends accept.
+4. **Execute.** `bifrost-interpreter` evaluates verified blocks one guest instruction at a time. `bifrost-codegen-clif` lowers a block to host code with a frame of guest registers, one runtime callback for memory and helpers, and a map from host offsets to guest PCs.
+5. **Dispatch.** `bifrost-runtime::raw` caches verified or compiled blocks per executor and checks the generation of every code page before reuse. It runs blocks within the instruction budget and translates service exits and helper failures into typed results.
+
+Instructions that IR does not express directly take one of two forms. An `Op::Helper` runs frontend code on the thread's registers inside the block, as the ARM64 floating-point and CRC32 instructions do through `Arm64Helpers`. An `Exit::Service` ends the block before an instruction that the embedder handles, such as an ARM64 supervisor call, counter read or pointer-authentication request.
+
+The process runner and the ABI bridge intercept syscalls, import thunks and native entries between blocks. See [ADR 0003](adr/0003-blocks-helpers-and-service-exits.md).
+
+See [ADR 0001](adr/0001-public-traits.md) for contract decisions, [ADR 0002](adr/0002-cranelift-block-abi.md) for the JIT frame and memory callback, and [IR v1](ir-spec.md) for the current verifier rules.

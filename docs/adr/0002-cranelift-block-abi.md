@@ -1,6 +1,6 @@
 # ADR 0002 — Cranelift block ABI
 
-**Status** Accepted for Phase 2.
+**Status** Accepted for Phase 2. [ADR 0003](0003-blocks-helpers-and-service-exits.md) replaces the single-instruction rule with straight-line blocks.
 
 The Cranelift backend compiles verified, single-instruction blocks for the baseline host ISA with the host's C calling convention. Machine code is returned as bytes with its guest span. Every host offset within that block maps to the same guest instruction. The backend rejects machine traps and unresolved relocations and limits the number of IR operations accepted per instruction.
 

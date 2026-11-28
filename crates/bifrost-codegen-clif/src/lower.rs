@@ -6,8 +6,8 @@ use bifrost_ir::{
 };
 use cranelift_codegen::{
     ir::{
-        AbiParam, Endianness, Function, InstBuilder, MemFlagsData, SigRef, Signature, Value,
-        condcodes::IntCC, types,
+        AbiParam, Endianness, Function, InstBuilder, MemFlagsData, SigRef, Signature, SourceLoc,
+        Value, condcodes::IntCC, types,
     },
     isa::TargetIsa,
 };
@@ -27,6 +27,7 @@ pub(crate) const VECTOR_REGISTERS: i32 = 39 * 8;
 pub(crate) const HELPER_VECTORS: i32 = 40 * 8;
 pub(crate) const FPCR: i32 = 44 * 8;
 pub(crate) const FPSR: i32 = 45 * 8;
+pub(crate) const FAULT_PC: i32 = 46 * 8;
 pub(crate) const DISPATCH: i64 = 0;
 pub(crate) const NONCANONICAL: i64 = 1;
 pub(crate) const ILLEGAL: i64 = 2;
@@ -34,6 +35,7 @@ pub(crate) const TRAP: i64 = 3;
 pub(crate) const HELPER_FAILED: i64 = 4;
 pub(crate) const ALIGNMENT_READ: i64 = 5;
 pub(crate) const ALIGNMENT_WRITE: i64 = 6;
+pub(crate) const SERVICE: i64 = 7;
 pub(crate) const DIV_UNSIGNED: u32 = 1 << 18;
 pub(crate) const DIV_SIGNED: u32 = 2 << 18;
 pub(crate) const MEMORY_WRITE: u32 = 1 << 17;
@@ -43,6 +45,8 @@ pub(crate) const MEMORY_VECTOR: u32 = 1 << 22;
 pub(crate) const MEMORY_ATOMIC_CLEAR: u32 = 1 << 23;
 pub(crate) const MEMORY_ATOMIC_SET: u32 = 1 << 24;
 pub(crate) const MEMORY_ATOMIC_SWAP: u32 = 1 << 25;
+/// Calls the state helper in the low 16 bits with its data and guest PC.
+pub(crate) const STATE_HELPER: u32 = 1 << 26;
 
 pub(crate) fn into_function(
     function: &mut Function,
@@ -88,8 +92,10 @@ pub(crate) fn into_function(
         pc: block.span.start,
     };
     for instruction in &block.instructions {
+        lowering.at(block.span.start, instruction.pc);
         lowering.instruction(instruction.op)?;
     }
+    lowering.at(block.span.start, block.exit_pc);
     lowering.exit(&block.exit)?;
     lowering.builder.seal_all_blocks();
     lowering.builder.finalize(isa.frontend_config());
@@ -115,6 +121,13 @@ struct Lowering<'a> {
 }
 
 impl Lowering<'_> {
+    /// Attributes the following host code to the guest instruction at `pc`.
+    fn at(&mut self, start: GuestAddress, pc: GuestAddress) {
+        self.pc = pc;
+        self.builder
+            .set_srcloc(SourceLoc::new((pc.0 - start.0) as u32));
+    }
+
     fn unsupported(&self, operation: &'static str) -> CompileError {
         CompileError::UnsupportedOperation {
             pc: self.pc,
@@ -125,6 +138,13 @@ impl Lowering<'_> {
     fn instruction(&mut self, op: Op) -> Result<(), CompileError> {
         let (out, value, width) = match op {
             Op::RequireFeature(_) => return Ok(()),
+            Op::Helper { helper, data } => {
+                let data = self.immediate(data as i64);
+                let pc = self.immediate(self.pc.0 as i64);
+                let status = self.call_helper(data, pc, STATE_HELPER | u32::from(helper.0));
+                self.check_status(status);
+                return Ok(());
+            }
             Op::Fence => {
                 self.builder.ins().fence();
                 return Ok(());
@@ -347,7 +367,7 @@ impl Lowering<'_> {
                 self.builder.ins().brif(invalid, fault, &[], success, &[]);
                 self.builder.switch_to_block(fault);
                 self.store(FAULT_DETAIL, address);
-                self.status(NONCANONICAL);
+                self.fail(NONCANONICAL);
                 self.builder.switch_to_block(success);
                 return Ok(());
             }
@@ -366,7 +386,7 @@ impl Lowering<'_> {
                 self.builder.ins().brif(invalid, fault, &[], success, &[]);
                 self.builder.switch_to_block(fault);
                 self.store(FAULT_DETAIL, address);
-                self.status(match access {
+                self.fail(match access {
                     MemoryAccess::Read => ALIGNMENT_READ,
                     MemoryAccess::Write => ALIGNMENT_WRITE,
                 });
@@ -583,13 +603,18 @@ impl Lowering<'_> {
         options |= u32::from(layout.endian == Endian::Big) << 16;
         options |= flags;
         let status = self.call_helper(self.guards[&guard], value, options);
+        self.check_status(status);
+        Ok(())
+    }
+
+    /// Leaves the block through the helper-failure exit when `status` is nonzero.
+    fn check_status(&mut self, status: Value) {
         let fault = self.builder.create_block();
         let success = self.builder.create_block();
         self.builder.ins().brif(status, fault, &[], success, &[]);
         self.builder.switch_to_block(fault);
-        self.status(HELPER_FAILED);
+        self.fail(HELPER_FAILED);
         self.builder.switch_to_block(success);
-        Ok(())
     }
 
     fn call_helper(&mut self, first: Value, second: Value, options: u32) -> Value {
@@ -716,17 +741,31 @@ impl Lowering<'_> {
         self.builder.ins().return_(&[status]);
     }
 
+    /// Records the current guest instruction and leaves the block with a non-dispatch status.
+    fn fail(&mut self, code: i64) {
+        let pc = self.immediate(self.pc.0 as i64);
+        self.store(FAULT_PC, pc);
+        self.status(code);
+    }
+
     fn exit(&mut self, exit: &Exit) -> Result<(), CompileError> {
         match exit {
             Exit::NextPc(next) => {
                 self.store(NEXT_PC, self.values[next].value);
                 self.status(DISPATCH);
             }
-            Exit::Fault(FaultClass::IllegalInstruction) => self.status(ILLEGAL),
+            Exit::Fault(FaultClass::IllegalInstruction) => self.fail(ILLEGAL),
             Exit::Trap { code } | Exit::Fault(FaultClass::Trap(code)) => {
                 let detail = self.immediate(i64::from(*code));
                 self.store(FAULT_DETAIL, detail);
-                self.status(TRAP);
+                self.fail(TRAP);
+            }
+            Exit::Service { code, data } => {
+                let code = self.immediate(i64::from(*code));
+                self.store(FAULT_DETAIL, code);
+                let data = self.immediate(*data as i64);
+                self.store(HELPER_VALUE, data);
+                self.fail(SERVICE);
             }
             _ => return Err(self.unsupported("block exit")),
         }

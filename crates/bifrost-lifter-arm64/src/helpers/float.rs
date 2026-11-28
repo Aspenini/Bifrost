@@ -1,10 +1,11 @@
-use bifrost_core::{Arm64State, GuestAddress};
+use bifrost_core::Arm64State;
 use bifrost_decoder_arm64::{
     FloatBinary, FloatBinaryKind, FloatCompare, FloatConvert, FloatMultiplyAdd, FloatToInteger,
     FloatUnary, FloatUnaryKind, IntegerToFloat,
 };
 
-use super::ExecutionError;
+use super::{INSTRUCTION_HELPER, UNSUPPORTED_FPCR};
+use bifrost_ir::HelperFailure;
 
 const INVALID: u32 = 1;
 const DIVIDE_BY_ZERO: u32 = 1 << 1;
@@ -18,10 +19,9 @@ const ROUNDING_MASK: u32 = 3 << 22;
 
 pub(super) fn multiply_add(
     cpu: &mut Arm64State,
-    pc: GuestAddress,
     op: FloatMultiplyAdd,
-) -> Result<(), ExecutionError> {
-    check_control(cpu, pc)?;
+) -> Result<(), HelperFailure> {
+    check_control(cpu)?;
     let format = if op.double {
         Format::DOUBLE
     } else {
@@ -35,16 +35,15 @@ pub(super) fn multiply_add(
     let lhs = read(op.lhs, op.negate_product);
     let addend = read(op.addend, op.negate_addend);
     let (bits, flags) = format.fma(lhs, read(op.rhs, false), addend, cpu.fpcr);
-    write_result(cpu, pc, op.dst, bits, flags | input_flags);
+    write_result(cpu, op.dst, bits, flags | input_flags);
     Ok(())
 }
 
 pub(super) fn integer_to_float(
     cpu: &mut Arm64State,
-    pc: GuestAddress,
     op: IntegerToFloat,
-) -> Result<(), ExecutionError> {
-    check_control(cpu, pc)?;
+) -> Result<(), HelperFailure> {
+    check_control(cpu)?;
     let format = if op.double {
         Format::DOUBLE
     } else {
@@ -67,7 +66,6 @@ pub(super) fn integer_to_float(
     }
     cpu.v[usize::from(op.dst)] = result;
     cpu.fpsr |= flags;
-    cpu.pc = GuestAddress(pc.0.wrapping_add(4));
     Ok(())
 }
 
@@ -98,19 +96,22 @@ fn integer_lane_to_float(
     }
 }
 
-fn check_control(cpu: &Arm64State, pc: GuestAddress) -> Result<(), ExecutionError> {
+fn check_control(cpu: &Arm64State) -> Result<(), HelperFailure> {
     if cpu.fpcr & !(DEFAULT_NAN | ROUNDING_MASK | FLUSH_TO_ZERO) != 0 {
-        return Err(ExecutionError::UnsupportedArm64Fpcr { pc, fpcr: cpu.fpcr });
+        return Err(HelperFailure {
+            helper: INSTRUCTION_HELPER,
+            code: UNSUPPORTED_FPCR,
+            detail: u64::from(cpu.fpcr),
+        });
     }
     Ok(())
 }
 
 pub(super) fn float_to_integer(
     cpu: &mut Arm64State,
-    pc: GuestAddress,
     op: FloatToInteger,
-) -> Result<(), ExecutionError> {
-    check_control(cpu, pc)?;
+) -> Result<(), HelperFailure> {
+    check_control(cpu)?;
     let format = if op.double {
         Format::DOUBLE
     } else {
@@ -136,7 +137,6 @@ pub(super) fn float_to_integer(
     } else if let Some(dst) = cpu.x.get_mut(usize::from(op.dst)) {
         *dst = result as u64;
     }
-    cpu.pc = GuestAddress(pc.0.wrapping_add(4));
     Ok(())
 }
 
@@ -179,12 +179,8 @@ fn float_lane_to_integer(format: Format, operand: Operand, width: u32, signed: b
     }
 }
 
-pub(super) fn convert(
-    cpu: &mut Arm64State,
-    pc: GuestAddress,
-    op: FloatConvert,
-) -> Result<(), ExecutionError> {
-    check_control(cpu, pc)?;
+pub(super) fn convert(cpu: &mut Arm64State, op: FloatConvert) -> Result<(), HelperFailure> {
+    check_control(cpu)?;
     let (from, to) = if op.to_double {
         (Format::SINGLE, Format::DOUBLE)
     } else {
@@ -232,23 +228,18 @@ pub(super) fn convert(
             )
         }
     };
-    write_result(cpu, pc, op.dst, bits, flags | input_flags);
+    write_result(cpu, op.dst, bits, flags | input_flags);
     Ok(())
 }
 
-pub(super) fn compare(
-    cpu: &mut Arm64State,
-    pc: GuestAddress,
-    op: FloatCompare,
-) -> Result<(), ExecutionError> {
+pub(super) fn compare(cpu: &mut Arm64State, op: FloatCompare) -> Result<(), HelperFailure> {
     use std::cmp::Ordering;
 
-    check_control(cpu, pc)?;
+    check_control(cpu)?;
     if let Some(when) = op.when
         && !condition_holds(cpu.nzcv, when.code)
     {
         cpu.nzcv = u32::from(when.fallback_nzcv) << 28;
-        cpu.pc = GuestAddress(pc.0.wrapping_add(4));
         return Ok(());
     }
     let format = if op.double {
@@ -294,7 +285,6 @@ pub(super) fn compare(
         Some(Ordering::Greater) => 0b0010,
         None => 0b0011,
     } << 28;
-    cpu.pc = GuestAddress(pc.0.wrapping_add(4));
     Ok(())
 }
 
@@ -316,18 +306,13 @@ fn condition_holds(nzcv: u32, condition: u8) -> bool {
     base ^ (condition & 1 != 0)
 }
 
-fn write_result(cpu: &mut Arm64State, pc: GuestAddress, dst: u8, bits: u64, flags: u32) {
+fn write_result(cpu: &mut Arm64State, dst: u8, bits: u64, flags: u32) {
     cpu.v[usize::from(dst)] = u128::from(bits);
     cpu.fpsr |= flags;
-    cpu.pc = GuestAddress(pc.0.wrapping_add(4));
 }
 
-pub(super) fn unary(
-    cpu: &mut Arm64State,
-    pc: GuestAddress,
-    op: FloatUnary,
-) -> Result<(), ExecutionError> {
-    check_control(cpu, pc)?;
+pub(super) fn unary(cpu: &mut Arm64State, op: FloatUnary) -> Result<(), HelperFailure> {
+    check_control(cpu)?;
     if op.kind == FloatUnaryKind::SquareRoot {
         let format = if op.double {
             Format::DOUBLE
@@ -341,7 +326,7 @@ pub(super) fn unary(
             &mut input_flags,
         );
         let (bits, flags) = format.square_root(value, cpu.fpcr);
-        write_result(cpu, pc, op.dst, bits, flags | input_flags);
+        write_result(cpu, op.dst, bits, flags | input_flags);
         return Ok(());
     }
     let lane_width = if op.double { 64 } else { 32 };
@@ -355,16 +340,11 @@ pub(super) fn unary(
     } else {
         bits & !sign_mask
     };
-    cpu.pc = GuestAddress(pc.0.wrapping_add(4));
     Ok(())
 }
 
-pub(super) fn binary(
-    cpu: &mut Arm64State,
-    pc: GuestAddress,
-    op: FloatBinary,
-) -> Result<(), ExecutionError> {
-    check_control(cpu, pc)?;
+pub(super) fn binary(cpu: &mut Arm64State, op: FloatBinary) -> Result<(), HelperFailure> {
+    check_control(cpu)?;
     let format = if op.double {
         Format::DOUBLE
     } else {
@@ -398,7 +378,7 @@ pub(super) fn binary(
             format.fma(rhs, one, lhs, cpu.fpcr)
         }
     };
-    write_result(cpu, pc, op.dst, bits, flags | input_flags);
+    write_result(cpu, op.dst, bits, flags | input_flags);
     Ok(())
 }
 
@@ -757,10 +737,10 @@ impl Wide {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bifrost_core::GuestAddress;
 
     #[test]
     fn compares_signed_zero_numbers_and_nan_with_architectural_flags() {
-        let pc = GuestAddress(0x1000);
         let mut cpu = Arm64State::default();
         let op = FloatCompare {
             lhs: 0,
@@ -770,19 +750,18 @@ mod tests {
             when: None,
         };
         cpu.v[0] = u128::from((-0.0f32).to_bits());
-        compare(&mut cpu, pc, op).unwrap();
+        compare(&mut cpu, op).unwrap();
         assert_eq!(cpu.nzcv, 0x6000_0000);
         cpu.v[0] = u128::from((-2.0f32).to_bits());
         cpu.v[1] = u128::from((-1.0f32).to_bits());
-        compare(&mut cpu, pc, op).unwrap();
+        compare(&mut cpu, op).unwrap();
         assert_eq!(cpu.nzcv, 0x8000_0000);
         cpu.v[0] = u128::from(f32::NAN.to_bits());
-        compare(&mut cpu, pc, op).unwrap();
+        compare(&mut cpu, op).unwrap();
         assert_eq!(cpu.nzcv, 0x3000_0000);
         assert_eq!(cpu.fpsr, 0);
         compare(
             &mut cpu,
-            pc,
             FloatCompare {
                 signal_quiet_nan: true,
                 ..op
@@ -813,9 +792,10 @@ mod tests {
         cpu.v[0] = u128::MAX;
         let before = cpu.clone();
         assert!(matches!(
-            multiply_add(&mut cpu, pc, op),
-            Err(ExecutionError::UnsupportedArm64Fpcr {
-                fpcr: 0x0000_0100,
+            multiply_add(&mut cpu, op),
+            Err(HelperFailure {
+                code: UNSUPPORTED_FPCR,
+                detail: 0x0000_0100,
                 ..
             })
         ));
@@ -839,12 +819,12 @@ mod tests {
         };
         cpu.v[1] = u128::from((-f64::MIN_POSITIVE).to_bits());
         cpu.v[2] = u128::from(0.5f64.to_bits());
-        binary(&mut cpu, pc, op).unwrap();
+        binary(&mut cpu, op).unwrap();
         assert_eq!(cpu.v[0], 1 << 63);
         assert_eq!(cpu.fpsr, UNDERFLOW);
 
         cpu.v[1] = (1 << 63) | 1;
-        binary(&mut cpu, pc, op).unwrap();
+        binary(&mut cpu, op).unwrap();
         assert_eq!(cpu.v[0], 1 << 63);
         assert_eq!(cpu.fpsr, UNDERFLOW | INPUT_DENORMAL);
 
@@ -852,7 +832,6 @@ mod tests {
         cpu.v[1] = (1 << 31) | 1;
         convert(
             &mut cpu,
-            pc,
             FloatConvert {
                 dst: 0,
                 src: 1,
@@ -888,7 +867,6 @@ mod tests {
             cpu.x[0] = u64::MAX;
             float_to_integer(
                 &mut cpu,
-                pc,
                 FloatToInteger {
                     dst: 0,
                     src: 1,
@@ -901,7 +879,6 @@ mod tests {
             .unwrap();
             assert_eq!(cpu.x[0], expected);
             assert_eq!(cpu.fpsr, flags);
-            assert_eq!(cpu.pc, GuestAddress(0x1004));
         }
     }
 

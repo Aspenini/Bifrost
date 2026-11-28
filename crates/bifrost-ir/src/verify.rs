@@ -85,6 +85,8 @@ pub enum VerifyErrorKind {
         expected: usize,
         found: usize,
     },
+    /// A service exit shares its PC with an operation of the block.
+    ServiceEffects,
 }
 
 impl fmt::Display for VerifyError {
@@ -129,7 +131,7 @@ pub(crate) fn verify(function: IrFunction) -> Result<VerifiedIrFunction, VerifyE
             match &blocks[&id].exit {
                 Exit::Jump(edge) => pending.push(edge.target),
                 Exit::Branch { yes, no, .. } => pending.extend([yes.target, no.target]),
-                Exit::NextPc(_) | Exit::Trap { .. } | Exit::Fault(_) => {}
+                Exit::NextPc(_) | Exit::Trap { .. } | Exit::Fault(_) | Exit::Service { .. } => {}
             }
         }
     }
@@ -184,6 +186,17 @@ fn verify_block(
         previous = inst.pc;
     }
     check_pc(block.exit_pc, previous)
+        .and_then(|()| {
+            let shared = block
+                .instructions
+                .last()
+                .is_some_and(|inst| inst.pc == block.exit_pc);
+            if shared && matches!(block.exit, Exit::Service { .. }) {
+                Err(VerifyErrorKind::ServiceEffects)
+            } else {
+                Ok(())
+            }
+        })
         .and_then(|()| values.no_unused_guards())
         .and_then(|()| values.exit(&block.exit, blocks))
         .map_err(|kind| VerifyError {
@@ -289,7 +302,7 @@ impl Values {
                 .ok_or(VerifyErrorKind::InvalidRegister(register))
         };
         let (out, ty) = match op {
-            Op::Fence => return Ok(()),
+            Op::Fence | Op::Helper { .. } => return Ok(()),
             Op::RequireFeature(feature) => {
                 return if target.features().contains(feature) {
                     Ok(())
@@ -565,7 +578,7 @@ impl Values {
                 self.edge(no, blocks)
             }
             Exit::NextPc(pc) => self.expect(*pc, Type::GuestAddress),
-            Exit::Trap { .. } | Exit::Fault(_) => Ok(()),
+            Exit::Trap { .. } | Exit::Fault(_) | Exit::Service { .. } => Ok(()),
         }
     }
 

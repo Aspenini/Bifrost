@@ -2,7 +2,7 @@ use super::{InterpreterError, Local, Locals, data, guarded_address, value::Value
 use bifrost_core::{
     AccessKind, FaultClass, GuestAddress, GuestFault, GuestMemory, GuestThread, MemoryError,
 };
-use bifrost_ir::{AddressConstraint, Endian, MemoryAccess, MemoryLayout, Op, Type};
+use bifrost_ir::{AddressConstraint, Endian, MemoryAccess, MemoryLayout, Op, StateHelpers, Type};
 
 pub(crate) enum EvalError {
     Guest(GuestFault),
@@ -14,10 +14,16 @@ pub(crate) fn instruction(
     pc: GuestAddress,
     thread: &mut GuestThread,
     memory: &mut dyn GuestMemory,
+    helpers: &dyn StateHelpers,
     locals: &mut Locals,
 ) -> Result<(), EvalError> {
     let (out, value) = match op {
         Op::RequireFeature(_) => return Ok(()),
+        Op::Helper { helper, data } => {
+            return helpers
+                .call(helper, data, pc, &mut thread.cpu)
+                .map_err(|failure| EvalError::Backend(InterpreterError::Helper { pc, failure }));
+        }
         Op::Fence => {
             std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
             return Ok(());

@@ -30,6 +30,13 @@ pub enum ExitReason {
         pc: GuestAddress,
         operation: Arm64PointerAuth,
     },
+    /// A frontend-defined service request from IR. Guest state is unchanged at `pc`.
+    /// Runtimes translate requests from their frontends into the typed variants above.
+    Service {
+        pc: GuestAddress,
+        code: u32,
+        data: u64,
+    },
 }
 
 /// The caller hands over one thread for the duration of a bounded run.

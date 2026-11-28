@@ -14,8 +14,12 @@ path = "native_x86.rs"
 name = "arm64-guest"
 path = "arm64_guest.rs"
 
+[[test]]
+name = "fuzz-smoke"
+path = "fuzz_smoke.rs"
+
 [dev-dependencies]
-bifrost-runtime = { workspace = true, features = ["guest-x86_64", "guest-aarch64", "interp", "jit-cranelift"] }
+bifrost-runtime = { workspace = true, features = ["guest-x86_64", "guest-aarch64", "interp", "jit-cranelift", "linux-elf", "windows-pe", "macho-inspect"] }
 bifrost-testkit.workspace = true
 
 [lints.rust]

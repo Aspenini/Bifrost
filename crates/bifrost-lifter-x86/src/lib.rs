@@ -71,14 +71,33 @@ impl InstructionLifter for X86Lifter {
         GuestIsa::X86_64
     }
 
-    /// Lifts one instruction. The dispatcher fetches the next instruction after this block exits.
-    fn lift_block(
+    fn lift_block_limited(
         &self,
         memory: &dyn GuestMemoryRead,
         pc: GuestAddress,
         features: &CpuFeatureSet,
+        max_instructions: u32,
     ) -> Result<IrFunction, Self::Error> {
-        self.lift(&fetch(memory, pc).map_err(LiftError::Decode)?, features)
+        let mut block = BlockBuilder::new();
+        let mut next = pc;
+        while block.instruction_count() < max_instructions.max(1) {
+            let lifted = fetch(memory, next)
+                .map_err(LiftError::Decode)
+                .and_then(|instruction| self.lift(&instruction, features));
+            let function = match lifted {
+                Ok(function) => function,
+                Err(error) if block.instruction_count() == 0 => return Err(error),
+                Err(_) => break,
+            };
+            let continues = block
+                .push(function)
+                .expect("single-instruction lifts are contiguous single blocks");
+            match block.next_pc() {
+                Some(pc) if continues => next = pc,
+                _ => break,
+            }
+        }
+        Ok(block.finish().expect("the first instruction was lifted"))
     }
 }
 

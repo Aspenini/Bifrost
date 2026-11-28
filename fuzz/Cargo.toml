@@ -1,0 +1,38 @@
+[package]
+name = "bifrost-fuzz"
+version = "0.0.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "=0.4.13"
+bifrost-runtime = { path = "../crates/bifrost-runtime", features = ["guest-x86_64", "guest-aarch64", "interp", "jit-cranelift", "linux-elf", "windows-pe", "macho-inspect"] }
+
+[[bin]]
+name = "arm64_backends"
+path = "fuzz_targets/arm64_backends.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "x86_backends"
+path = "fuzz_targets/x86_backends.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "images"
+path = "fuzz_targets/images.rs"
+test = false
+doc = false
+bench = false
+
+# Fuzzing builds with nightly sanitizer flags, so it stays outside the main workspace.
+[workspace]
+members = ["."]

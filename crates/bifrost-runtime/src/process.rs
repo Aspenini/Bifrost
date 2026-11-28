@@ -556,9 +556,17 @@ fn execute(
     let mut ready = (0..threads.len()).collect::<VecDeque<_>>();
     while let Some(index) = ready.pop_front() {
         let slot = &mut threads[index];
-        for _ in 0..QUANTUM {
-            remaining = remaining.checked_sub(1).ok_or(RunError::Budget)?;
-            match step_thread(&mut slot.thread, services, &mut engine)? {
+        let mut quantum = QUANTUM;
+        while quantum != 0 {
+            if remaining == 0 {
+                return Err(RunError::Budget);
+            }
+            let limit = quantum.min(remaining);
+            let (action, executed) = step_thread(&mut slot.thread, services, &mut engine, limit)?;
+            let executed = executed.clamp(1, limit);
+            remaining -= executed;
+            quantum -= executed;
+            match action {
                 Action::Continue => {}
                 #[cfg(feature = "linux-elf")]
                 Action::Yield => break,
@@ -584,11 +592,14 @@ fn execute(
     }
 }
 
+/// Runs a service at the thread PC, or at most `limit` guest instructions up to the next block
+/// boundary. Services are reached by control transfers, which end every block.
 fn step_thread(
     thread: &mut GuestThread,
     services: &mut Services<'_>,
     engine: &mut Engine<'_>,
-) -> Result<Action, RunError> {
+    limit: u64,
+) -> Result<(Action, u64), RunError> {
     let pc = thread.cpu.pc();
     let action = services.dispatch(thread, engine.memory());
     if !matches!(&action, Ok(Action::Step)) {
@@ -596,11 +607,11 @@ fn step_thread(
             thread: thread.id,
             pc,
         });
-        return action;
+        return action.map(|action| (action, 1));
     }
-    match engine.step(thread)? {
-        ExitReason::Dispatch(_) => Ok(Action::Continue),
-        ExitReason::Fault(fault) => Err(RunError::Fault(fault)),
+    match engine.run_block(thread, limit)? {
+        (ExitReason::Dispatch(_), executed) => Ok((Action::Continue, executed)),
+        (ExitReason::Fault(fault), _) => Err(RunError::Fault(fault)),
         _ => Err(RunError::Backend),
     }
 }
@@ -640,15 +651,19 @@ impl Engine<'_> {
         }
     }
 
-    fn step(&mut self, thread: &mut GuestThread) -> Result<ExitReason, ExecutionError> {
+    fn run_block(
+        &mut self,
+        thread: &mut GuestThread,
+        limit: u64,
+    ) -> Result<(ExitReason, u64), ExecutionError> {
         match self {
-            Self::Interpreter(engine) => engine.step(thread),
+            Self::Interpreter(engine) => engine.run_block(thread, limit),
             #[cfg(all(
                 feature = "jit-cranelift",
                 any(target_arch = "x86_64", target_arch = "aarch64"),
                 any(target_os = "linux", target_os = "windows")
             ))]
-            Self::Jit(engine) => engine.step(thread),
+            Self::Jit(engine) => engine.run_block(thread, limit),
         }
     }
 }

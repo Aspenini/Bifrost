@@ -35,6 +35,7 @@ jobs:
       - run: cargo check --locked -p bifrost-runtime --no-default-features --features "guest-aarch64,interp"
       - run: cargo check --locked -p bifrost-runtime --no-default-features --features "guest-aarch64,jit-cranelift"
       - run: cargo run --locked -p xtask -- check-deps
+      - run: cargo bench --locked -p bifrost-runtime --all-features --no-run
       - run: cargo run --locked -p bifrost-example-verify-ir
       - run: cargo run --locked -p bifrost-example-execute-raw-x86
       - run: cargo run --locked -p bifrost-example-execute-raw-x86 --features jit-cranelift
@@ -45,3 +46,15 @@ jobs:
       - run: cargo run --locked -p bifrost-example-host-function-bridge --features jit-cranelift
         if: runner.os == 'Linux' || matrix.os == 'windows-latest'
       - run: cargo run --locked -p bifrost-cli -- capabilities
+
+  fuzz:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install nightly --profile minimal
+      - run: cargo install --locked --version 0.13.2 cargo-fuzz
+      - name: Run each fuzz target briefly
+        run: |
+          for target in arm64_backends x86_backends images; do
+            cargo +nightly fuzz run "$target" -- -max_total_time=60
+          done

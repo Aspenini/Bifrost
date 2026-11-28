@@ -13,7 +13,18 @@ use cranelift_codegen::{Context, control::ControlPlane, isa::OwnedTargetIsa, set
 use std::fmt;
 
 pub const COMPILER_VERSION: &str = "cranelift-0.134.4";
-const MAX_OPERATIONS: usize = 256;
+/// The largest number of IR operations accepted for one guest instruction.
+const MAX_INSTRUCTION_OPERATIONS: usize = 256;
+/// The largest number of IR operations accepted for one block.
+const MAX_BLOCK_OPERATIONS: usize = 4096;
+
+/// A host code range and the guest instruction it implements.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct PcRange {
+    start: u32,
+    end: u32,
+    pc: GuestAddress,
+}
 
 /// Lowered host code and the guest span it implements.
 #[derive(Debug)]
@@ -21,6 +32,8 @@ pub struct MachineCode {
     bytes: Vec<u8>,
     guest: CodeSpan,
     guest_isa: GuestIsa,
+    pcs: Vec<GuestAddress>,
+    map: Vec<PcRange>,
 }
 
 impl MachineCode {
@@ -32,9 +45,24 @@ impl MachineCode {
         self.guest
     }
 
-    /// Resolves offsets within the emitted single-instruction block to its guest PC.
+    /// The guest PCs of the block's instructions in execution order.
+    pub fn guest_pcs(&self) -> &[GuestAddress] {
+        &self.pcs
+    }
+
+    /// Resolves a host offset to the guest instruction it implements. Shared prologue and
+    /// epilogue code maps to the nearest preceding instruction, or to the block's first one.
     pub fn guest_pc_at(&self, host_offset: usize) -> Option<GuestAddress> {
-        (host_offset < self.bytes.len()).then_some(self.guest.start)
+        if host_offset >= self.bytes.len() {
+            return None;
+        }
+        let offset = u32::try_from(host_offset).ok()?;
+        let preceding = self
+            .map
+            .iter()
+            .filter(|range| range.start <= offset)
+            .max_by_key(|range| (range.end > offset, range.start));
+        Some(preceding.map_or(self.guest.start, |range| range.pc))
     }
 }
 
@@ -57,7 +85,7 @@ impl fmt::Display for CompileError {
         match self {
             Self::Host(message) => write!(f, "Cranelift host unavailable: {message}"),
             Self::UnsupportedBlock => {
-                f.write_str("expected a single bounded scalar instruction without block parameters")
+                f.write_str("expected a bounded straight-line scalar block without parameters")
             }
             Self::UnsupportedOperation { pc, operation } => {
                 write!(f, "cannot lower {operation} at guest PC {:#x}", pc.0)
@@ -102,14 +130,22 @@ impl CodegenBackend for Compiler {
     ) -> Result<MachineCode, CompileError> {
         let isa = block.target().isa();
         let block = block.as_ref();
+        let pcs: Vec<_> = block.instruction_pcs().collect();
+        let longest = pcs
+            .iter()
+            .map(|&pc| {
+                block
+                    .instructions
+                    .iter()
+                    .filter(|instruction| instruction.pc == pc)
+                    .count()
+            })
+            .max()
+            .unwrap_or(0);
         if !matches!(isa, GuestIsa::X86_64 | GuestIsa::AArch64)
             || !block.parameters.is_empty()
-            || block.span.start != block.exit_pc
-            || block.instructions.len() > MAX_OPERATIONS
-            || block
-                .instructions
-                .iter()
-                .any(|instruction| instruction.pc != block.span.start)
+            || block.instructions.len() > MAX_BLOCK_OPERATIONS
+            || longest > MAX_INSTRUCTION_OPERATIONS
         {
             return Err(CompileError::UnsupportedBlock);
         }
@@ -125,10 +161,25 @@ impl CodegenBackend for Compiler {
         if !code.buffer.traps().is_empty() {
             return Err(CompileError::MachineTrap);
         }
+        let map = code
+            .buffer
+            .get_srclocs_sorted()
+            .iter()
+            .filter(|range| !range.loc.is_default())
+            .filter_map(|range| {
+                Some(PcRange {
+                    start: range.start,
+                    end: range.end,
+                    pc: block.span.start.checked_add(u64::from(range.loc.bits()))?,
+                })
+            })
+            .collect();
         Ok(MachineCode {
             bytes: code.code_buffer().to_vec(),
             guest: block.span,
             guest_isa: isa,
+            pcs,
+            map,
         })
     }
 }

@@ -1,6 +1,6 @@
 //! Guarded guest byte access and a sparse, owned address space.
 
-use bifrost_core::{AccessKind, GuestAddress};
+use bifrost_core::{AccessKind, CodePage, GuestAddress};
 pub use bifrost_core::{GuestMemory, GuestMemoryRead, MemoryError, Protection};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -623,6 +623,15 @@ impl GuestMemoryRead for AddressSpace {
 
     fn fetch(&self, address: GuestAddress, output: &mut [u8]) -> Result<(), MemoryError> {
         self.copy_out(address, output, AccessKind::Execute)
+    }
+
+    fn code_page(&self, address: GuestAddress) -> Option<CodePage> {
+        let start = self.page_base(address.0);
+        Some(CodePage {
+            start: GuestAddress(start),
+            len: self.page_size as u64,
+            generation: self.generation_at(GuestAddress(start))?,
+        })
     }
 }
 

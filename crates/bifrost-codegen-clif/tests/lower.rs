@@ -36,6 +36,61 @@ fn emits_machine_code_and_guest_pc_maps_for_scalar_fixtures() {
     }
 }
 
+struct Code(&'static [u8]);
+
+impl bifrost_core::GuestMemoryRead for Code {
+    fn read(
+        &self,
+        address: GuestAddress,
+        output: &mut [u8],
+    ) -> Result<(), bifrost_core::MemoryError> {
+        self.fetch(address, output)
+    }
+
+    fn fetch(
+        &self,
+        address: GuestAddress,
+        output: &mut [u8],
+    ) -> Result<(), bifrost_core::MemoryError> {
+        let start = (address.0 - 0x1000) as usize;
+        let bytes = self
+            .0
+            .get(start..start + output.len())
+            .ok_or(bifrost_core::MemoryError::Unmapped(address))?;
+        output.copy_from_slice(bytes);
+        Ok(())
+    }
+}
+
+#[test]
+fn maps_host_code_to_each_instruction_of_a_multi_instruction_block() {
+    use bifrost_ir::InstructionLifter;
+
+    // add rax, rbx; sub rax, rbx; add rax, -1; jmp -4
+    let memory = Code(&[
+        0x48, 0x01, 0xd8, 0x48, 0x29, 0xd8, 0x48, 0x83, 0xc0, 0xff, 0xeb, 0xfc,
+    ]);
+    let pc = GuestAddress(0x1000);
+    let function = X86Lifter
+        .lift_block(&memory, pc, &Default::default())
+        .unwrap()
+        .verify()
+        .unwrap();
+    let block = function.blocks().next().unwrap();
+    let code = Compiler::new()
+        .unwrap()
+        .compile(&block, &CodegenOptions::default())
+        .unwrap();
+    let pcs = [0x1000, 0x1003, 0x1006, 0x100a].map(GuestAddress);
+    assert_eq!(code.guest_pcs(), pcs);
+    assert_eq!(code.guest_span().len, 12);
+    let mapped: std::collections::BTreeSet<_> = (0..code.bytes().len())
+        .filter_map(|offset| code.guest_pc_at(offset))
+        .collect();
+    assert!(mapped.iter().all(|pc| pcs.contains(pc)));
+    assert!(mapped.len() >= 3, "host code maps to {mapped:?}");
+}
+
 #[test]
 fn refuses_wide_integers_outside_the_scalar_subset() {
     let mut function = scalar_ir();

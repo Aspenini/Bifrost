@@ -8,7 +8,10 @@ use bifrost_core::{
     TraceEvent, TraceSink,
 };
 use bifrost_executor::{ExecutionBudget, ExitReason};
-use bifrost_ir::{BlockId, Edge, Exit, IrBlock, Type, ValueId, VerifiedIrFunction};
+use bifrost_ir::{
+    BlockId, Edge, Exit, HelperFailure, IrBlock, NoHelpers, StateHelpers, Type, ValueId,
+    VerifiedIrFunction,
+};
 use evaluate::EvalError;
 use std::{collections::BTreeMap, fmt};
 use value::Value;
@@ -19,6 +22,12 @@ pub enum StepOutcome {
     Continue(GuestAddress),
     Dispatch(GuestAddress),
     Fault(GuestFault),
+    /// The block requested a runtime service. The thread PC stays at `pc`.
+    Service {
+        pc: GuestAddress,
+        code: u32,
+        data: u64,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -43,6 +52,10 @@ pub enum InterpreterError {
     Finished,
     UnsupportedIr,
     Memory(MemoryError),
+    Helper {
+        pc: GuestAddress,
+        failure: HelperFailure,
+    },
 }
 
 impl fmt::Display for InterpreterError {
@@ -66,6 +79,7 @@ impl fmt::Display for InterpreterError {
             Self::Finished => f.write_str("IR execution has already exited"),
             Self::UnsupportedIr => f.write_str("IR operation is unsupported by this interpreter"),
             Self::Memory(error) => error.fmt(f),
+            Self::Helper { pc, failure } => write!(f, "{failure} at guest PC {:#x}", pc.0),
         }
     }
 }
@@ -74,6 +88,7 @@ impl std::error::Error for InterpreterError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Memory(error) => Some(error),
+            Self::Helper { failure, .. } => Some(failure),
             _ => None,
         }
     }
@@ -91,6 +106,7 @@ type Locals = BTreeMap<ValueId, Local>;
 /// at one guest PC within a block, including the terminator when it has that PC.
 pub struct Interpreter<'a> {
     function: &'a VerifiedIrFunction,
+    helpers: &'a dyn StateHelpers,
     blocks: BTreeMap<BlockId, usize>,
     block: usize,
     offset: usize,
@@ -100,9 +116,19 @@ pub struct Interpreter<'a> {
 
 impl<'a> Interpreter<'a> {
     /// Entry arguments carry the raw bits of the verified entry block's parameters.
+    /// `Op::Helper` operations fail with [`InterpreterError::Helper`].
     pub fn new(
         function: &'a VerifiedIrFunction,
         arguments: &[u128],
+    ) -> Result<Self, InterpreterError> {
+        Self::with_helpers(function, arguments, &NoHelpers)
+    }
+
+    /// Like [`Interpreter::new`], resolving `Op::Helper` operations through `helpers`.
+    pub fn with_helpers(
+        function: &'a VerifiedIrFunction,
+        arguments: &[u128],
+        helpers: &'a dyn StateHelpers,
     ) -> Result<Self, InterpreterError> {
         let ir = function.as_ref();
         let blocks: BTreeMap<_, _> = ir
@@ -132,6 +158,7 @@ impl<'a> Interpreter<'a> {
         }
         Ok(Self {
             function,
+            helpers,
             blocks,
             block,
             offset: 0,
@@ -178,7 +205,8 @@ impl<'a> Interpreter<'a> {
             .get(self.offset)
             .filter(|inst| inst.pc == pc)
         {
-            match evaluate::instruction(inst.op, pc, thread, memory, &mut self.locals) {
+            match evaluate::instruction(inst.op, pc, thread, memory, self.helpers, &mut self.locals)
+            {
                 Ok(()) => self.offset += 1,
                 Err(EvalError::Guest(fault)) => return Ok(self.fault(thread, trace, fault)),
                 Err(EvalError::Backend(error)) => {
@@ -212,6 +240,9 @@ impl<'a> Interpreter<'a> {
                 StepOutcome::Continue(_) => {}
                 StepOutcome::Dispatch(pc) => return Ok(ExitReason::Dispatch(pc)),
                 StepOutcome::Fault(fault) => return Ok(ExitReason::Fault(fault)),
+                StepOutcome::Service { pc, code, data } => {
+                    return Ok(ExitReason::Service { pc, code, data });
+                }
             }
         }
         Ok(ExitReason::BudgetExhausted)
@@ -240,6 +271,14 @@ impl<'a> Interpreter<'a> {
             }
             Exit::Fault(class) => return Ok(self.trap(thread, trace, *class)),
             Exit::Trap { code } => return Ok(self.trap(thread, trace, FaultClass::Trap(*code))),
+            &Exit::Service { code, data } => {
+                self.finished = true;
+                return Ok(StepOutcome::Service {
+                    pc: block.exit_pc,
+                    code,
+                    data,
+                });
+            }
             _ => {
                 self.finished = true;
                 return Err(InterpreterError::UnsupportedIr);

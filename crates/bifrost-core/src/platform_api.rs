@@ -32,6 +32,23 @@ pub fn validate_guest_access(
 pub trait GuestMemoryRead {
     fn read(&self, address: GuestAddress, output: &mut [u8]) -> Result<(), MemoryError>;
     fn fetch(&self, address: GuestAddress, output: &mut [u8]) -> Result<(), MemoryError>;
+
+    /// Describes the page holding `address` for reuse of translated code.
+    ///
+    /// The generation must change whenever the page's bytes, permissions or mapping change.
+    /// Executors reuse a translation only while every page it was fetched from reports the
+    /// same generation. The default tracks no pages, so translations are not reused.
+    fn code_page(&self, _address: GuestAddress) -> Option<CodePage> {
+        None
+    }
+}
+
+/// A guest page and the generation of its current bytes, permissions and mapping.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CodePage {
+    pub start: GuestAddress,
+    pub len: u64,
+    pub generation: u64,
 }
 
 /// Writes are all-or-nothing on error. Mutation requires exclusive access.

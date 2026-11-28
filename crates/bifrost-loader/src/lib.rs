@@ -62,20 +62,21 @@ pub fn slice(bytes: &[u8], offset: u64, len: u64) -> Result<&[u8], LoadError> {
     let end = usize::try_from(end).map_err(|_| LoadError::Truncated)?;
     bytes.get(start..end).ok_or(LoadError::Truncated)
 }
+/// Reads `N` bytes at `offset`, or reports a truncated image.
+pub fn array_at<const N: usize>(bytes: &[u8], offset: u64) -> Result<[u8; N], LoadError> {
+    slice(bytes, offset, N as u64)?
+        .first_chunk()
+        .copied()
+        .ok_or(LoadError::Truncated)
+}
 pub fn u16_at(bytes: &[u8], offset: u64) -> Result<u16, LoadError> {
-    Ok(u16::from_le_bytes(
-        slice(bytes, offset, 2)?.try_into().unwrap(),
-    ))
+    array_at(bytes, offset).map(u16::from_le_bytes)
 }
 pub fn u32_at(bytes: &[u8], offset: u64) -> Result<u32, LoadError> {
-    Ok(u32::from_le_bytes(
-        slice(bytes, offset, 4)?.try_into().unwrap(),
-    ))
+    array_at(bytes, offset).map(u32::from_le_bytes)
 }
 pub fn u64_at(bytes: &[u8], offset: u64) -> Result<u64, LoadError> {
-    Ok(u64::from_le_bytes(
-        slice(bytes, offset, 8)?.try_into().unwrap(),
-    ))
+    array_at(bytes, offset).map(u64::from_le_bytes)
 }
 
 impl Image<'_> {

@@ -1,12 +1,20 @@
 //! Bifröst IR v1, a typed, block-local SSA representation of guest effects.
 
+mod block;
+mod helper;
+mod remap;
 mod verify;
 
 use bifrost_core::{
     CpuFeature, CpuFeatureSet, FaultClass, GuestAddress, GuestIsa, GuestMemoryRead, GuestTarget,
 };
+pub use block::{BlockBuildError, BlockBuilder};
+pub use helper::{HelperFailure, HelperId, NoHelpers, StateHelpers};
 use std::fmt;
 pub use verify::{VerifiedIrBlock, VerifiedIrFunction, VerifyError, VerifyErrorKind};
+
+/// The default upper bound on guest instructions in one lifted block.
+pub const MAX_BLOCK_INSTRUCTIONS: u32 = 32;
 
 pub const IR_VERSION: u32 = 1;
 
@@ -16,11 +24,29 @@ pub trait InstructionLifter {
     type Error: std::error::Error + Send + Sync + 'static;
 
     fn guest_isa(&self) -> GuestIsa;
+
+    /// Lifts the straight-line block at `pc`, up to [`MAX_BLOCK_INSTRUCTIONS`] guest instructions.
     fn lift_block(
         &self,
         memory: &dyn GuestMemoryRead,
         pc: GuestAddress,
         features: &CpuFeatureSet,
+    ) -> Result<IrFunction, Self::Error> {
+        self.lift_block_limited(memory, pc, features, MAX_BLOCK_INSTRUCTIONS)
+    }
+
+    /// Lifts at least one and at most `max_instructions` guest instructions starting at `pc`.
+    ///
+    /// A block ends after an instruction that does not fall through to the next one, before an
+    /// instruction that cannot be fetched or lifted, or at the limit. Only a failure at `pc`
+    /// itself is reported as an error. A runtime that intercepts guest addresses between
+    /// instructions must therefore only intercept addresses reached by a control transfer.
+    fn lift_block_limited(
+        &self,
+        memory: &dyn GuestMemoryRead,
+        pc: GuestAddress,
+        features: &CpuFeatureSet,
+        max_instructions: u32,
     ) -> Result<IrFunction, Self::Error>;
 }
 
@@ -396,6 +422,13 @@ pub enum Op {
         second: ValueId,
         guard: ValueId,
     },
+    /// Calls a frontend-defined helper on the architectural registers of the current thread.
+    /// Earlier register writes are visible to it, and later register reads observe its writes.
+    /// A helper does not change the guest PC or guest memory.
+    Helper {
+        helper: HelperId,
+        data: u64,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -425,6 +458,12 @@ pub enum Exit {
         code: u32,
     },
     Fault(FaultClass),
+    /// Return a frontend-defined service request to the runtime. The guest PC stays at the
+    /// exit PC, and no operation of the block may share that PC.
+    Service {
+        code: u32,
+        data: u64,
+    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -435,6 +474,27 @@ pub struct IrBlock {
     pub instructions: Vec<Instruction>,
     pub exit_pc: GuestAddress,
     pub exit: Exit,
+}
+
+impl IrBlock {
+    /// The guest PCs of the block's instructions in execution order, including the exit PC.
+    pub fn instruction_pcs(&self) -> impl Iterator<Item = GuestAddress> + '_ {
+        let mut previous = None;
+        self.instructions
+            .iter()
+            .map(|instruction| instruction.pc)
+            .chain(std::iter::once(self.exit_pc))
+            .filter(move |&pc| {
+                let new = previous != Some(pc);
+                previous = Some(pc);
+                new
+            })
+    }
+
+    /// The number of guest instructions covered by the block.
+    pub fn instruction_count(&self) -> u32 {
+        self.instruction_pcs().count() as u32
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

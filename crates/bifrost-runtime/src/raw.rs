@@ -6,17 +6,20 @@ use bifrost_core::{
     AccessKind, FaultClass, GuestAddress, GuestFault, GuestIsa, GuestMemoryRead, GuestTarget,
     GuestThread, TraceEvent, TraceSink,
 };
-use bifrost_ir::{InstructionLifter, IrFunction, VerifyError};
+#[cfg(feature = "interp")]
+use bifrost_ir::VerifiedIrFunction;
+use bifrost_ir::{
+    HelperFailure, InstructionLifter, IrFunction, MAX_BLOCK_INSTRUCTIONS, NoHelpers, StateHelpers,
+    VerifyError,
+};
 use std::fmt;
 
-#[cfg(feature = "guest-aarch64")]
-mod arm64_crc;
-#[cfg(feature = "guest-aarch64")]
-mod arm64_float;
+mod cache;
 #[cfg(feature = "jit-cranelift")]
 mod jit;
+pub use cache::CacheStats;
 #[cfg(feature = "jit-cranelift")]
-pub use jit::{CacheStats, RawJit};
+pub use jit::RawJit;
 
 #[cfg(all(
     feature = "jit-cranelift",
@@ -84,9 +87,7 @@ impl fmt::Display for ExecutionError {
             Self::Publish(error) => write!(f, "could not publish executable JIT code: {error}"),
             #[cfg(feature = "jit-cranelift")]
             Self::Jit(error) => error.fmt(f),
-            Self::UnexpectedIrExit => {
-                f.write_str("single-instruction translation did not dispatch or fault")
-            }
+            Self::UnexpectedIrExit => f.write_str("translated block ended with an unexpected exit"),
         }
     }
 }
@@ -129,29 +130,83 @@ fn check_isa(expected: GuestIsa, thread: &GuestThread) -> Result<(), ExecutionEr
     }
 }
 
+/// Lifts at most `limit` guest instructions at `pc`.
 fn lift(
     isa: GuestIsa,
     memory: &dyn GuestMemoryRead,
     pc: GuestAddress,
+    limit: u32,
 ) -> Result<IrFunction, ExecutionError> {
     match isa {
         #[cfg(feature = "guest-x86_64")]
         GuestIsa::X86_64 => bifrost_lifter_x86::X86Lifter
-            .lift_block(memory, pc, &Default::default())
+            .lift_block_limited(memory, pc, &Default::default(), limit)
             .map_err(ExecutionError::Lift),
         #[cfg(feature = "guest-aarch64")]
         GuestIsa::AArch64 => bifrost_lifter_arm64::Arm64Lifter
-            .lift_block(memory, pc, &Default::default())
+            .lift_block_limited(memory, pc, &Default::default(), limit)
             .map_err(ExecutionError::Arm64Lift),
         _ => unreachable!("executor targets are validated at construction"),
     }
 }
 
+/// The helpers that the selected frontend emits.
+fn helpers(isa: GuestIsa) -> &'static dyn StateHelpers {
+    match isa {
+        #[cfg(feature = "guest-aarch64")]
+        GuestIsa::AArch64 => &bifrost_lifter_arm64::Arm64Helpers,
+        _ => &NoHelpers,
+    }
+}
+
+/// Translates a frontend service request into its typed exit.
+fn service_exit(isa: GuestIsa, pc: GuestAddress, code: u32, data: u64) -> ExitReason {
+    #[cfg(feature = "guest-aarch64")]
+    if isa == GuestIsa::AArch64 {
+        use bifrost_lifter_arm64::{Arm64Service, service_request};
+        match service_request(code, data, pc) {
+            Some(Arm64Service::SupervisorCall { immediate }) => {
+                return ExitReason::Arm64SupervisorCall { pc, immediate };
+            }
+            Some(Arm64Service::ReadCounter { register, rt }) => {
+                return ExitReason::Arm64ReadCounter { pc, register, rt };
+            }
+            Some(Arm64Service::PointerAuth(operation)) => {
+                return ExitReason::Arm64PointerAuth { pc, operation };
+            }
+            _ => {}
+        }
+    }
+    let _ = isa;
+    ExitReason::Service { pc, code, data }
+}
+
+/// Reports frontend helper failures with a dedicated error variant where one exists.
+fn helper_error(
+    pc: GuestAddress,
+    failure: HelperFailure,
+    fallback: ExecutionError,
+) -> ExecutionError {
+    #[cfg(feature = "guest-aarch64")]
+    if failure.helper == bifrost_lifter_arm64::INSTRUCTION_HELPER
+        && failure.code == bifrost_lifter_arm64::UNSUPPORTED_FPCR
+    {
+        return ExecutionError::UnsupportedArm64Fpcr {
+            pc,
+            fpcr: failure.detail as u32,
+        };
+    }
+    let _ = (pc, failure);
+    fallback
+}
+
+/// Converts a failure to lift the first instruction into a guest fault where one applies.
+/// The exit consumes one instruction of the budget.
 fn report_lift_failure(
     trace: &mut dyn TraceSink,
     thread: &mut GuestThread,
     error: ExecutionError,
-) -> Result<ExitReason, ExecutionError> {
+) -> Result<(ExitReason, u64), ExecutionError> {
     let pc = thread.cpu.pc();
     trace.record(TraceEvent::Step {
         thread: thread.id,
@@ -165,110 +220,7 @@ fn report_lift_failure(
             memory_access,
         })
     };
-    let failure = match error {
-        #[cfg(feature = "guest-aarch64")]
-        ExecutionError::Arm64Lift(bifrost_lifter_arm64::LiftError::SupervisorCall {
-            pc,
-            immediate,
-        }) => return Ok(ExitReason::Arm64SupervisorCall { pc, immediate }),
-        #[cfg(feature = "guest-aarch64")]
-        ExecutionError::Arm64Lift(bifrost_lifter_arm64::LiftError::ReadCounter {
-            pc,
-            register,
-            rt,
-        }) => return Ok(ExitReason::Arm64ReadCounter { pc, register, rt }),
-        #[cfg(feature = "guest-aarch64")]
-        ExecutionError::Arm64Lift(bifrost_lifter_arm64::LiftError::Crc32 { pc, operation }) => {
-            let bifrost_core::CpuState::AArch64(cpu) = &mut thread.cpu else {
-                unreachable!("ARM64 instruction requires ARM64 state");
-            };
-            arm64_crc::execute(cpu, pc, operation);
-            return Ok(ExitReason::Dispatch(cpu.pc));
-        }
-        #[cfg(feature = "guest-aarch64")]
-        ExecutionError::Arm64Lift(bifrost_lifter_arm64::LiftError::FloatMultiplyAdd {
-            pc,
-            operation,
-        }) => {
-            let bifrost_core::CpuState::AArch64(cpu) = &mut thread.cpu else {
-                unreachable!("ARM64 instruction requires ARM64 state");
-            };
-            arm64_float::multiply_add(cpu, pc, operation)?;
-            return Ok(ExitReason::Dispatch(cpu.pc));
-        }
-        #[cfg(feature = "guest-aarch64")]
-        ExecutionError::Arm64Lift(bifrost_lifter_arm64::LiftError::IntegerToFloat {
-            pc,
-            operation,
-        }) => {
-            let bifrost_core::CpuState::AArch64(cpu) = &mut thread.cpu else {
-                unreachable!("ARM64 instruction requires ARM64 state");
-            };
-            arm64_float::integer_to_float(cpu, pc, operation)?;
-            return Ok(ExitReason::Dispatch(cpu.pc));
-        }
-        #[cfg(feature = "guest-aarch64")]
-        ExecutionError::Arm64Lift(bifrost_lifter_arm64::LiftError::FloatToInteger {
-            pc,
-            operation,
-        }) => {
-            let bifrost_core::CpuState::AArch64(cpu) = &mut thread.cpu else {
-                unreachable!("ARM64 instruction requires ARM64 state");
-            };
-            arm64_float::float_to_integer(cpu, pc, operation)?;
-            return Ok(ExitReason::Dispatch(cpu.pc));
-        }
-        #[cfg(feature = "guest-aarch64")]
-        ExecutionError::Arm64Lift(bifrost_lifter_arm64::LiftError::FloatBinary {
-            pc,
-            operation,
-        }) => {
-            let bifrost_core::CpuState::AArch64(cpu) = &mut thread.cpu else {
-                unreachable!("ARM64 instruction requires ARM64 state");
-            };
-            arm64_float::binary(cpu, pc, operation)?;
-            return Ok(ExitReason::Dispatch(cpu.pc));
-        }
-        #[cfg(feature = "guest-aarch64")]
-        ExecutionError::Arm64Lift(bifrost_lifter_arm64::LiftError::FloatCompare {
-            pc,
-            operation,
-        }) => {
-            let bifrost_core::CpuState::AArch64(cpu) = &mut thread.cpu else {
-                unreachable!("ARM64 instruction requires ARM64 state");
-            };
-            arm64_float::compare(cpu, pc, operation)?;
-            return Ok(ExitReason::Dispatch(cpu.pc));
-        }
-        #[cfg(feature = "guest-aarch64")]
-        ExecutionError::Arm64Lift(bifrost_lifter_arm64::LiftError::FloatUnary {
-            pc,
-            operation,
-        }) => {
-            let bifrost_core::CpuState::AArch64(cpu) = &mut thread.cpu else {
-                unreachable!("ARM64 instruction requires ARM64 state");
-            };
-            arm64_float::unary(cpu, pc, operation)?;
-            return Ok(ExitReason::Dispatch(cpu.pc));
-        }
-        #[cfg(feature = "guest-aarch64")]
-        ExecutionError::Arm64Lift(bifrost_lifter_arm64::LiftError::FloatConvert {
-            pc,
-            operation,
-        }) => {
-            let bifrost_core::CpuState::AArch64(cpu) = &mut thread.cpu else {
-                unreachable!("ARM64 instruction requires ARM64 state");
-            };
-            arm64_float::convert(cpu, pc, operation)?;
-            return Ok(ExitReason::Dispatch(cpu.pc));
-        }
-        #[cfg(feature = "guest-aarch64")]
-        ExecutionError::Arm64Lift(bifrost_lifter_arm64::LiftError::PointerAuth {
-            pc,
-            operation,
-        }) => {
-            return Ok(ExitReason::Arm64PointerAuth { pc, operation });
-        }
+    let failure = match &error {
         #[cfg(feature = "guest-x86_64")]
         ExecutionError::Lift(bifrost_lifter_x86::LiftError::Decode(error)) => {
             use bifrost_decoder_x86::DecodeError;
@@ -279,7 +231,7 @@ fn report_lift_failure(
                 DecodeError::Invalid { .. } => fault(FaultClass::IllegalInstruction, None),
                 DecodeError::NonCanonical { address, .. } => fault(
                     FaultClass::NonCanonicalAddress,
-                    Some((address, AccessKind::Execute)),
+                    Some((*address, AccessKind::Execute)),
                 ),
                 _ => None,
             }
@@ -292,7 +244,7 @@ fn report_lift_failure(
                     source.guest_fault(pc, thread.id, AccessKind::Execute)
                 }
                 DecodeError::Alignment(address) => {
-                    fault(FaultClass::Alignment, Some((address, AccessKind::Execute)))
+                    fault(FaultClass::Alignment, Some((*address, AccessKind::Execute)))
                 }
                 _ => None,
             }
@@ -304,34 +256,50 @@ fn report_lift_failure(
     };
     thread.pending_fault = Some(fault);
     trace.record(TraceEvent::Fault(fault));
-    Ok(ExitReason::Fault(fault))
+    Ok((ExitReason::Fault(fault), 1))
 }
 
-fn run_steps(
+/// Runs blocks until the budget is spent or an exit other than dispatch occurs.
+fn run_blocks(
     isa: GuestIsa,
     thread: &mut GuestThread,
     budget: ExecutionBudget,
-    mut step: impl FnMut(&mut GuestThread) -> Result<ExitReason, ExecutionError>,
+    mut run_block: impl FnMut(&mut GuestThread, u64) -> Result<(ExitReason, u64), ExecutionError>,
 ) -> Result<ExitReason, ExecutionError> {
     check_isa(isa, thread)?;
     if let Some(fault) = thread.pending_fault {
         return Ok(ExitReason::Fault(fault));
     }
-    for _ in 0..budget.instructions {
-        match step(thread)? {
-            ExitReason::Dispatch(_) => {}
-            reason => return Ok(reason),
+    let mut remaining = budget.instructions;
+    while remaining != 0 {
+        match run_block(thread, remaining)? {
+            (ExitReason::Dispatch(_), executed) => {
+                remaining = remaining.saturating_sub(executed.max(1));
+            }
+            (reason, _) => return Ok(reason),
         }
     }
     Ok(ExitReason::BudgetExhausted)
 }
 
-/// Interprets decoded and verified raw guest instructions using the selected baseline guest.
+/// The block instruction limit for a remaining budget of `limit` instructions.
+fn block_limit(limit: u64) -> u32 {
+    limit.clamp(1, u64::from(MAX_BLOCK_INSTRUCTIONS)) as u32
+}
+
+#[cfg(feature = "interp")]
+const DEFAULT_INTERPRETER_CACHE_CAPACITY: usize = 1024;
+
+/// Interprets decoded and verified raw guest blocks using the selected baseline guest.
+///
+/// Verified blocks are reused while the guest memory reports unchanged code pages through
+/// [`GuestMemoryRead::code_page`]. Other memory implementations translate on every visit.
 #[cfg(feature = "interp")]
 pub struct RawInterpreter<'a> {
     isa: GuestIsa,
     memory: &'a mut dyn GuestMemory,
     trace: &'a mut dyn TraceSink,
+    cache: cache::BlockCache<VerifiedIrFunction>,
 }
 
 #[cfg(feature = "interp")]
@@ -362,30 +330,96 @@ impl<'a> RawInterpreter<'a> {
         memory: &'a mut dyn GuestMemory,
         trace: &'a mut dyn TraceSink,
     ) -> Self {
-        Self { isa, memory, trace }
+        Self {
+            isa,
+            memory,
+            trace,
+            cache: cache::BlockCache::new(DEFAULT_INTERPRETER_CACHE_CAPACITY),
+        }
     }
 
+    /// Bounds the number of resident verified blocks. Zero disables reuse.
+    pub fn set_cache_capacity(&mut self, capacity: usize) {
+        self.cache.set_capacity(capacity);
+    }
+
+    pub fn cache_stats(&self) -> CacheStats {
+        self.cache.stats()
+    }
+
+    /// Executes one guest instruction.
     pub fn step(&mut self, thread: &mut GuestThread) -> Result<ExitReason, ExecutionError> {
-        use bifrost_interpreter::{Interpreter, StepOutcome};
+        self.run_block(thread, 1).map(|(exit, _)| exit)
+    }
+
+    /// Executes at most `limit` guest instructions of the block at the thread PC and returns
+    /// the exit with the number of instructions that completed.
+    pub(crate) fn run_block(
+        &mut self,
+        thread: &mut GuestThread,
+        limit: u64,
+    ) -> Result<(ExitReason, u64), ExecutionError> {
+        use bifrost_interpreter::{Interpreter, InterpreterError, StepOutcome};
 
         check_isa(self.isa, thread)?;
         if let Some(fault) = thread.pending_fault {
-            return Ok(ExitReason::Fault(fault));
+            return Ok((ExitReason::Fault(fault), 0));
         }
-        let function = match lift(self.isa, self.memory, thread.cpu.pc()) {
-            Ok(function) => function,
-            Err(error) => return report_lift_failure(self.trace, thread, error),
+        let pc = thread.cpu.pc();
+        let limit = limit.max(1);
+        let lift_limit = block_limit(limit);
+        let owned;
+        // The interpreter stops after any instruction, so a complete block is always usable.
+        let function = match self.cache.find(&*self.memory, pc, lift_limit, true) {
+            Some(slot) => self.cache.value(slot),
+            None => {
+                let function = match lift(self.isa, &*self.memory, pc, lift_limit) {
+                    Ok(function) => function,
+                    Err(error) => return report_lift_failure(self.trace, thread, error),
+                };
+                let block = &function.blocks[0];
+                let (span, count) = (block.span, block.instruction_count());
+                let verified = function.verify().map_err(ExecutionError::Verify)?;
+                match self
+                    .cache
+                    .insert(&*self.memory, pc, lift_limit, span, count, verified)
+                {
+                    Ok(slot) => self.cache.value(slot),
+                    Err(verified) => {
+                        owned = verified;
+                        &owned
+                    }
+                }
+            }
         };
-        let verified = function.verify().map_err(ExecutionError::Verify)?;
-        let mut interpreter =
-            Interpreter::new(&verified, &[]).map_err(ExecutionError::Interpreter)?;
-        match interpreter
-            .step(thread, self.memory, self.trace)
-            .map_err(ExecutionError::Interpreter)?
-        {
-            StepOutcome::Dispatch(next) => Ok(ExitReason::Dispatch(next)),
-            StepOutcome::Fault(fault) => Ok(ExitReason::Fault(fault)),
-            _ => Err(ExecutionError::UnexpectedIrExit),
+        let mut interpreter = Interpreter::with_helpers(function, &[], helpers(self.isa))
+            .map_err(ExecutionError::Interpreter)?;
+        let mut executed = 0;
+        loop {
+            let outcome = interpreter
+                .step(thread, self.memory, self.trace)
+                .map_err(|error| match error {
+                    InterpreterError::Helper { pc, failure } => {
+                        helper_error(pc, failure, ExecutionError::Interpreter(error))
+                    }
+                    error => ExecutionError::Interpreter(error),
+                })?;
+            match outcome {
+                StepOutcome::Continue(next) => {
+                    executed += 1;
+                    if executed == limit {
+                        return Ok((ExitReason::Dispatch(next), executed));
+                    }
+                }
+                StepOutcome::Dispatch(next) => {
+                    return Ok((ExitReason::Dispatch(next), executed + 1));
+                }
+                StepOutcome::Fault(fault) => return Ok((ExitReason::Fault(fault), executed)),
+                StepOutcome::Service { pc, code, data } => {
+                    return Ok((service_exit(self.isa, pc, code, data), executed));
+                }
+                _ => return Err(ExecutionError::UnexpectedIrExit),
+            }
         }
     }
 }
@@ -399,7 +433,10 @@ impl Executor for RawInterpreter<'_> {
         thread: &mut GuestThread,
         budget: ExecutionBudget,
     ) -> Result<ExitReason, Self::Error> {
-        run_steps(self.isa, thread, budget, |thread| self.step(thread))
+        let isa = self.isa;
+        run_blocks(isa, thread, budget, |thread, limit| {
+            self.run_block(thread, limit)
+        })
     }
 }
 
@@ -408,6 +445,13 @@ impl bifrost_bridge::BridgeBackend for RawInterpreter<'_> {
     type Error = ExecutionError;
     fn step(&mut self, thread: &mut GuestThread) -> Result<ExitReason, ExecutionError> {
         RawInterpreter::step(self, thread)
+    }
+    fn run_block(
+        &mut self,
+        thread: &mut GuestThread,
+        limit: u64,
+    ) -> Result<(ExitReason, u64), ExecutionError> {
+        RawInterpreter::run_block(self, thread, limit)
     }
     fn memory(&mut self) -> &mut dyn bifrost_core::GuestMemory {
         self.memory

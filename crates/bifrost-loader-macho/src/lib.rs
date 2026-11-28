@@ -1,6 +1,8 @@
 //! Experimental metadata inspection for thin and universal Mach-O executables.
 use bifrost_core::{GuestAddress, GuestIsa};
-use bifrost_loader::{Format, LoadError, MAX_IMAGE_BYTES, Metadata, slice, u32_at, u64_at};
+use bifrost_loader::{
+    Format, LoadError, MAX_IMAGE_BYTES, Metadata, array_at, slice, u32_at, u64_at,
+};
 mod standalone;
 pub use standalone::standalone_image;
 
@@ -107,15 +109,11 @@ pub fn inspect_universal(bytes: &[u8]) -> Result<Vec<UniversalSlice>, LoadError>
 }
 
 fn be32(bytes: &[u8], offset: u64) -> Result<u32, LoadError> {
-    Ok(u32::from_be_bytes(
-        slice(bytes, offset, 4)?.try_into().unwrap(),
-    ))
+    array_at(bytes, offset).map(u32::from_be_bytes)
 }
 
 fn be64(bytes: &[u8], offset: u64) -> Result<u64, LoadError> {
-    Ok(u64::from_be_bytes(
-        slice(bytes, offset, 8)?.try_into().unwrap(),
-    ))
+    array_at(bytes, offset).map(u64::from_be_bytes)
 }
 
 /// Reads the entry address from LC_MAIN and its file-backed __TEXT segment.

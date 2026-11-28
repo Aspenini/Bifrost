@@ -1,0 +1,316 @@
+//! Floating-point and vector register behavior.
+
+use super::*;
+
+#[test]
+fn floating_point_and_vector_lanes_match_on_both_backends() {
+    let execute = |#[allow(unused_variables)] jit: bool| {
+        let (mut memory, mut thread) = memory_and_thread(
+            &[
+                0x1f41_0800,
+                0x1f04_0863,
+                0x1e62_0261,
+                0x1e61_2805,
+                0x6f07_e5c6,
+                0x4d00_8026,
+                0x4ddf_9027,
+                0x6ea0_f8e9,
+                0x138c_4d8c, // ror w12,w12,#19 (EXTR alias)
+                0x138c_000d, // extr w13,w0,w12,#0
+                0x1e20_40e8, // fmov s8,s7
+                0x1e60_40eb, // fmov d11,d7
+                0x1e22_c10e, // fcvt d14,s8
+                0x1e62_40af, // fcvt s15,d5
+                0x1e21_c1f0, // fsqrt s16,s15 (negative input sets invalid)
+                0x1e64_0420, // fccmp d1,d4,#0,eq
+                0x1f41_8436, // fmsub d22,d1,d1,d1
+                0x1f61_0437, // fnmadd d23,d1,d1,d1
+                0x1f61_8438, // fnmsub d24,d1,d1,d1
+                0xd53b_442a, // mrs x10,fpsr
+                0xd51b_4414, // msr fpcr,x20
+                0xd53b_440b, // mrs x11,fpcr
+                0xd51b_443f, // msr fpsr,xzr
+                0x1e61_0b39, // fmul d25,d25,d1 (default NaN enabled)
+                0xd53b_442c, // mrs x12,fpsr
+                0x4e21_db5b, // scvtf v27.4s,v26.4s
+                0x4ea1_bb7c, // fcvtzs v28.4s,v27.4s
+                0x7e21_db5d, // ucvtf s29,s26
+                0x9e38_036e, // fcvtzs x14,s27
+            ],
+            Protection::ReadWrite,
+        );
+        let CpuState::AArch64(cpu) = &mut thread.cpu else {
+            unreachable!()
+        };
+        let epsilon = 2.0f64.powi(-27);
+        cpu.v[0] = u128::from((1.0 + epsilon).to_bits()) | (u128::MAX << 64);
+        cpu.v[1] = u128::from((1.0 - epsilon).to_bits());
+        cpu.v[2] = u128::from((-1.0f64).to_bits()) | (u128::MAX << 64);
+        cpu.v[3] = u128::from(f32::INFINITY.to_bits());
+        cpu.v[7] = 0xdead_beef_0123_4567_89ab_cdef_cafe_babe;
+        cpu.v[25] = 0x7ff0_0000_0000_0001;
+        cpu.v[26] = 0xffff_fffc_0000_0003_ffff_fffe_0000_0001;
+        cpu.v[29] = u128::MAX;
+        cpu.x[19] = 0x1234_5678_ffff_fffd;
+        cpu.x[20] = 0xffff_ffff_0200_0040;
+        cpu.x[12] = 0x1234_5678_9988_7766;
+        // The binary32 instruction multiplies infinity by the zero in V4.
+        cpu.fpsr = 1 << 27;
+        cpu.nzcv = 0x4000_0000;
+        let budget = ExecutionBudget { instructions: 29 };
+        let mut trace = Trace::default();
+        let interpret = |memory: &mut AddressSpace, thread: &mut GuestThread, trace: &mut Trace| {
+            RawInterpreter::new(&target(), memory, trace)
+                .unwrap()
+                .run(thread, budget)
+                .unwrap()
+        };
+        #[cfg(all(
+            feature = "jit-cranelift",
+            any(target_arch = "x86_64", target_arch = "aarch64"),
+            any(target_os = "linux", target_os = "windows")
+        ))]
+        let stop = if jit {
+            use bifrost_runtime::raw::{RawJit, SystemJitMemory};
+            RawJit::new(&target(), &mut memory, &mut trace, SystemJitMemory)
+                .unwrap()
+                .run(&mut thread, budget)
+                .unwrap()
+        } else {
+            interpret(&mut memory, &mut thread, &mut trace)
+        };
+        #[cfg(not(all(
+            feature = "jit-cranelift",
+            any(target_arch = "x86_64", target_arch = "aarch64"),
+            any(target_os = "linux", target_os = "windows")
+        )))]
+        let stop = interpret(&mut memory, &mut thread, &mut trace);
+        assert_eq!(stop, ExitReason::BudgetExhausted);
+        assert_eq!(trace.0.len(), 29);
+        let cpu = state(&thread);
+        assert_eq!(cpu.pc, Addr(CODE.0 + 116));
+        assert_eq!(cpu.v[0], u128::from((-2.0f64.powi(-54)).to_bits()));
+        assert_eq!(cpu.v[3], u128::from(f32::NAN.to_bits()));
+        assert_eq!(cpu.v[1], u128::from((-3.0f64).to_bits()));
+        assert_eq!(cpu.v[5], u128::from((-3.0f64).to_bits()));
+        assert_eq!(cpu.v[6], 0xffff_ff00_ffff_ff00_ffff_ff00_ffff_ff00);
+        assert_eq!(cpu.v[7], 0xffff_ff00_0123_4567_89ab_cdef_cafe_babe);
+        assert_eq!(
+            cpu.v[9],
+            cpu.v[7] ^ 0x8000_0000_8000_0000_8000_0000_8000_0000
+        );
+        assert_eq!(cpu.x[1], DATA.0 + 4);
+        assert_eq!(cpu.x[13], u64::from(0x9988_7766_u32.rotate_right(19)));
+        assert_eq!(cpu.x[10], (1 << 27) | 0x11);
+        assert_eq!(cpu.x[11], 1 << 25);
+        assert_eq!(cpu.x[12], 1);
+        assert_eq!(cpu.v[8], u128::from(cpu.v[7] as u32));
+        assert_eq!(cpu.v[11], u128::from(cpu.v[7] as u64));
+        assert_eq!(
+            cpu.v[14],
+            u128::from(f64::from(f32::from_bits(cpu.v[8] as u32)).to_bits())
+        );
+        assert_eq!(cpu.v[15], u128::from((-3.0f32).to_bits()));
+        assert_eq!(cpu.v[16], u128::from(f32::NAN.to_bits()));
+        assert_eq!(cpu.nzcv, 0x8000_0000);
+        assert_eq!(cpu.v[22], u128::from((-12.0f64).to_bits()));
+        assert_eq!(cpu.v[23], u128::from((-6.0f64).to_bits()));
+        assert_eq!(cpu.v[24], u128::from(12.0f64.to_bits()));
+        assert_eq!(cpu.v[25], u128::from(f64::NAN.to_bits()));
+        assert_eq!(cpu.v[27], 0xc080_0000_4040_0000_c000_0000_3f80_0000);
+        assert_eq!(cpu.v[28], cpu.v[26]);
+        assert_eq!(cpu.v[29], u128::from(1.0f32.to_bits()));
+        assert_eq!(cpu.x[14], 1);
+        let mut lane = [0; 4];
+        memory.read(DATA, &mut lane).unwrap();
+        assert_eq!(u32::from_le_bytes(lane), 0xffff_ff00);
+        assert_eq!(cpu.fpcr, 1 << 25);
+        assert_eq!(cpu.fpsr, 1);
+    };
+    execute(false);
+    #[cfg(all(
+        feature = "jit-cranelift",
+        any(target_arch = "x86_64", target_arch = "aarch64"),
+        any(target_os = "linux", target_os = "windows")
+    ))]
+    execute(true);
+}
+
+#[test]
+fn scalar_and_vector_operations_preserve_bits_and_clear_unused_lanes() {
+    let words = [
+        0xfd40_0420, // ldr d0,[x1,#8]
+        0xbd00_1420, // str s0,[x1,#20]
+        0x3cc2_0022, // ldur q2,[x1,#32]
+        0x6d42_1c26, // ldp d6,d7,[x1,#32]
+        0x2d08_1c26, // stp s6,s7,[x1,#64]
+        0x2d48_2c2a, // ldp s10,s11,[x1,#64]
+        0x9e66_0008, // fmov x8,d0
+        0x1e27_0104, // fmov s4,w8
+        0x1e7f_1003, // fmov d3,#-1.5
+        0x1e20_1005, // fmov s5,#2.0
+        0x3c83_0c22, // str q2,[x1,#48]!
+        0x4e20_584c, // cnt v12.16b,v2.16b
+        0x0e20_5842, // cnt v2.8b,v2.8b
+        0x0e31_b84d, // addv b13,v2.8b
+        0x4e31_b9ce, // addv b14,v14.16b
+        0x0e71_b9ef, // addv h15,v15.4h
+        0x4e71_ba10, // addv h16,v16.8h
+        0x4eb1_ba31, // addv s17,v17.4s
+    ];
+    let execute = |#[allow(unused_variables)] jit: bool| {
+        let (mut memory, mut thread) = memory_and_thread(&words, Protection::ReadWrite);
+        let value = 0x1234_5678_dead_beef_u64;
+        let lanes = 0xdead_face_cafe_beef_8765_4321_0123_4567_u128;
+        memory
+            .write(Addr(DATA.0 + 8), &value.to_le_bytes())
+            .unwrap();
+        memory
+            .write(Addr(DATA.0 + 32), &lanes.to_le_bytes())
+            .unwrap();
+        let CpuState::AArch64(cpu) = &mut thread.cpu else {
+            unreachable!()
+        };
+        cpu.v.fill(u128::MAX);
+        let budget = ExecutionBudget {
+            instructions: words.len() as u64,
+        };
+        let run_interpreter = |memory: &mut AddressSpace, thread: &mut GuestThread| {
+            RawInterpreter::new(&target(), memory, &mut ())
+                .unwrap()
+                .run(thread, budget)
+                .unwrap()
+        };
+        #[cfg(all(
+            feature = "jit-cranelift",
+            any(target_arch = "x86_64", target_arch = "aarch64"),
+            any(target_os = "linux", target_os = "windows")
+        ))]
+        let stop = if jit {
+            use bifrost_runtime::raw::{RawJit, SystemJitMemory};
+            RawJit::new(&target(), &mut memory, &mut (), SystemJitMemory)
+                .unwrap()
+                .run(&mut thread, budget)
+                .unwrap()
+        } else {
+            run_interpreter(&mut memory, &mut thread)
+        };
+        #[cfg(not(all(
+            feature = "jit-cranelift",
+            any(target_arch = "x86_64", target_arch = "aarch64"),
+            any(target_os = "linux", target_os = "windows")
+        )))]
+        let stop = run_interpreter(&mut memory, &mut thread);
+
+        assert_eq!(stop, ExitReason::BudgetExhausted);
+        let cpu = state(&thread);
+        assert_eq!(cpu.x[1], DATA.0 + 48);
+        assert_eq!(cpu.x[8], value);
+        assert_eq!(cpu.v[0], u128::from(value));
+        assert_eq!(cpu.v[2], 0x0404_0302_0103_0305);
+        assert_eq!(cpu.v[3], u128::from((-1.5f64).to_bits()));
+        assert_eq!(cpu.v[4], u128::from(value as u32));
+        assert_eq!(cpu.v[5], u128::from(2f32.to_bits()));
+        assert_eq!(cpu.v[6], u128::from(lanes as u64));
+        assert_eq!(cpu.v[7], lanes >> 64);
+        assert_eq!(cpu.v[10], u128::from(lanes as u32));
+        assert_eq!(cpu.v[11], u128::from((lanes >> 64) as u32));
+        assert_eq!(cpu.v[12], 0x0605_0605_0407_0607_0404_0302_0103_0305);
+        assert_eq!(cpu.v[13], 25);
+        assert_eq!(cpu.v[14], 0xf0);
+        assert_eq!(cpu.v[15], 0xfffc);
+        assert_eq!(cpu.v[16], 0xfff8);
+        assert_eq!(cpu.v[17], 0xffff_fffc);
+        let mut scalar = [0; 4];
+        memory.read(Addr(DATA.0 + 20), &mut scalar).unwrap();
+        assert_eq!(scalar, (value as u32).to_le_bytes());
+        let mut vector = [0; 16];
+        memory.read(Addr(DATA.0 + 48), &mut vector).unwrap();
+        assert_eq!(vector, lanes.to_le_bytes());
+    };
+    execute(false);
+    #[cfg(all(
+        feature = "jit-cranelift",
+        any(target_arch = "x86_64", target_arch = "aarch64"),
+        any(target_os = "linux", target_os = "windows")
+    ))]
+    execute(true);
+}
+
+#[test]
+fn vector_pair_transfers_preserve_all_bits_and_fault_before_writeback() {
+    let execute = |#[allow(unused_variables)] jit: bool, crossing_page: bool| {
+        let words = if crossing_page {
+            [0xac81_1c26, 0xd503_201f] // stp q6,q7,[x1],#32; nop
+        } else {
+            [0xadbf_1fe6, 0xacc1_7fe8] // stp q6,q7,[sp,#-32]!; ldp q8,q31,[sp],#32
+        };
+        let (mut memory, mut thread) = memory_and_thread(&words, Protection::ReadWrite);
+        let end = DATA.0 + 4096;
+        let first = 0x0123_4567_89ab_cdef_fedc_ba98_7654_3210_u128;
+        let second = 0xabba_aaba_0000_0012_ffee_0042_6677_8899_u128;
+        let CpuState::AArch64(cpu) = &mut thread.cpu else {
+            unreachable!()
+        };
+        cpu.v[6] = first;
+        cpu.v[7] = second;
+        cpu.x[1] = end - 16;
+        memory.write(Addr(end - 32), &[0x55; 32]).unwrap();
+        let budget = ExecutionBudget { instructions: 2 };
+        let run_interpreter = |memory: &mut AddressSpace, thread: &mut GuestThread| {
+            RawInterpreter::new(&target(), memory, &mut ())
+                .unwrap()
+                .run(thread, budget)
+                .unwrap()
+        };
+        #[cfg(all(
+            feature = "jit-cranelift",
+            any(target_arch = "x86_64", target_arch = "aarch64"),
+            any(target_os = "linux", target_os = "windows")
+        ))]
+        let stop = if jit {
+            use bifrost_runtime::raw::{RawJit, SystemJitMemory};
+            RawJit::new(&target(), &mut memory, &mut (), SystemJitMemory)
+                .unwrap()
+                .run(&mut thread, budget)
+                .unwrap()
+        } else {
+            run_interpreter(&mut memory, &mut thread)
+        };
+        #[cfg(not(all(
+            feature = "jit-cranelift",
+            any(target_arch = "x86_64", target_arch = "aarch64"),
+            any(target_os = "linux", target_os = "windows")
+        )))]
+        let stop = run_interpreter(&mut memory, &mut thread);
+
+        let mut data = [0; 32];
+        memory.read(Addr(end - 32), &mut data).unwrap();
+        let cpu = state(&thread);
+        if crossing_page {
+            let ExitReason::Fault(fault) = stop else {
+                panic!("expected guest memory fault")
+            };
+            assert_eq!(fault.memory_access, Some((Addr(end), AccessKind::Write)));
+            assert_eq!(cpu.pc, CODE);
+            assert_eq!(cpu.x[1], end - 16);
+            assert_eq!(data, [0x55; 32]);
+        } else {
+            assert_eq!(stop, ExitReason::BudgetExhausted);
+            assert_eq!(cpu.sp, Addr(end));
+            assert_eq!(cpu.v[8], first);
+            assert_eq!(cpu.v[31], second);
+            assert_eq!(&data[..16], &first.to_le_bytes());
+            assert_eq!(&data[16..], &second.to_le_bytes());
+        }
+    };
+    for crossing_page in [false, true] {
+        execute(false, crossing_page);
+        #[cfg(all(
+            feature = "jit-cranelift",
+            any(target_arch = "x86_64", target_arch = "aarch64"),
+            any(target_os = "linux", target_os = "windows")
+        ))]
+        execute(true, crossing_page);
+    }
+}

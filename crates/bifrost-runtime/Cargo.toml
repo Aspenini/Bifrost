@@ -56,3 +56,8 @@ bifrost-testkit.workspace = true
 
 [lints]
 workspace = true
+
+[[bench]]
+name = "execution"
+harness = false
+required-features = ["guest-x86_64", "guest-aarch64", "interp"]
