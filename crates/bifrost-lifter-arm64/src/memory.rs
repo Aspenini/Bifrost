@@ -223,16 +223,7 @@ pub(super) fn lift(ir: &mut Builder, instruction: DecodedInstruction) -> Option<
             signed,
             word,
         } => {
-            let base = ir.memory_base(base, load);
-            let index = ir.read(index);
-            let index = ir.extend_word(index, extend);
-            let offset = ir.shift_register(
-                index,
-                RegisterShift::Left,
-                if scale { size_log2 } else { 0 },
-                false,
-            );
-            let address = ir.binary(IntOp::Add, base, offset);
+            let address = ir.register_offset_address(base, index, extend, scale, size_log2, load);
             if signed {
                 ir.load_signed(reg, address, size_log2, word);
             } else {

@@ -61,6 +61,30 @@ pub(super) fn decode(word: u32) -> Option<Operation> {
             },
         });
     }
+    let register_extend = match (word >> 13) & 7 {
+        2 => Some(AddressExtend::UnsignedWord),
+        6 => Some(AddressExtend::SignedWord),
+        3 | 7 => Some(AddressExtend::Doubleword),
+        _ => None,
+    };
+    if word & 0x3f20_0c00 == 0x3c20_0800 {
+        let quad = word & (1 << 23) != 0;
+        if quad && word >> 30 != 0 {
+            return Some(Operation::Undefined);
+        }
+        let Some(extend) = register_extend else {
+            return Some(Operation::Undefined);
+        };
+        return Some(Operation::VectorRegisterOffsetMemory {
+            reg: (word & 31) as u8,
+            base,
+            index: reg(word >> 16, false),
+            extend,
+            scale: word & (1 << 12) != 0,
+            size_log2: if quad { 4 } else { (word >> 30) as u8 },
+            load: word & (1 << 22) != 0,
+        });
+    }
     if word & 0x3f20_0c00 == 0x3820_0800 {
         let size_log2 = (word >> 30) as u8;
         let signed = word & (1 << 23) != 0;
@@ -68,11 +92,8 @@ pub(super) fn decode(word: u32) -> Option<Operation> {
         if signed && (size_log2 == 3 || (size_log2 == 2 && opc_low)) {
             return Some(Operation::Unsupported);
         }
-        let extend = match (word >> 13) & 7 {
-            2 => AddressExtend::UnsignedWord,
-            6 => AddressExtend::SignedWord,
-            3 | 7 => AddressExtend::Doubleword,
-            _ => return Some(Operation::Undefined),
+        let Some(extend) = register_extend else {
+            return Some(Operation::Undefined);
         };
         return Some(Operation::RegisterOffsetMemory {
             reg: dst,

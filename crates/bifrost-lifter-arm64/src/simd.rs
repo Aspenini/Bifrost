@@ -284,6 +284,20 @@ pub(super) fn lift(ir: &mut Builder, instruction: DecodedInstruction) -> Option<
             }
             ir.next(next)
         }
+        Operation::VectorRegisterOffsetMemory {
+            reg,
+            base,
+            index,
+            extend,
+            scale,
+            size_log2,
+            load,
+        } => {
+            let address = ir.register_offset_address(base, index, extend, scale, size_log2, load);
+            let address = ir.address(address);
+            access_vector(ir, reg, address, size_log2, load);
+            ir.next(next)
+        }
         Operation::VectorMemory {
             reg,
             base,
@@ -299,42 +313,7 @@ pub(super) fn lift(ir: &mut Builder, instruction: DecodedInstruction) -> Option<
             } else {
                 updated
             });
-            let access = if load {
-                MemoryAccess::Read
-            } else {
-                MemoryAccess::Write
-            };
-            let ty =
-                [Type::I8, Type::I16, Type::I32, Type::I64, Type::V128][usize::from(size_log2)];
-            let layout = MemoryLayout { ty, ..QWORD };
-            let guard = ir.value(|out| Op::Guard {
-                out,
-                address,
-                access,
-                layout,
-            });
-            let register = Register::Arm64(Arm64Reg::V(reg));
-            if load {
-                let value = ir.value(|out| Op::Load { out, guard, layout });
-                let value = if ty == Type::V128 {
-                    value
-                } else {
-                    ir.value(|out| Op::VectorFromLow { out, value })
-                };
-                ir.emit(Op::WriteRegister { register, value });
-            } else {
-                let value = ir.value(|out| Op::ReadRegister { out, register });
-                let value = if ty == Type::V128 {
-                    value
-                } else {
-                    ir.value(|out| Op::VectorLow { out, value, ty })
-                };
-                ir.emit(Op::Store {
-                    guard,
-                    value,
-                    layout,
-                });
-            }
+            access_vector(ir, reg, address, size_log2, load);
             if addressing != PairAddressing::Offset {
                 ir.write(base, updated);
             }
@@ -458,4 +437,44 @@ pub(super) fn lift(ir: &mut Builder, instruction: DecodedInstruction) -> Option<
         }
         _ => return None,
     })
+}
+
+/// Loads or stores the low `1 << size_log2` bytes of a vector register at a guest address.
+/// Loads clear the rest of the register.
+fn access_vector(ir: &mut Builder, reg: u8, address: ValueId, size_log2: u8, load: bool) {
+    let access = if load {
+        MemoryAccess::Read
+    } else {
+        MemoryAccess::Write
+    };
+    let ty = [Type::I8, Type::I16, Type::I32, Type::I64, Type::V128][usize::from(size_log2)];
+    let layout = MemoryLayout { ty, ..QWORD };
+    let guard = ir.value(|out| Op::Guard {
+        out,
+        address,
+        access,
+        layout,
+    });
+    let register = Register::Arm64(Arm64Reg::V(reg));
+    if load {
+        let value = ir.value(|out| Op::Load { out, guard, layout });
+        let value = if ty == Type::V128 {
+            value
+        } else {
+            ir.value(|out| Op::VectorFromLow { out, value })
+        };
+        ir.emit(Op::WriteRegister { register, value });
+    } else {
+        let value = ir.value(|out| Op::ReadRegister { out, register });
+        let value = if ty == Type::V128 {
+            value
+        } else {
+            ir.value(|out| Op::VectorLow { out, value, ty })
+        };
+        ir.emit(Op::Store {
+            guard,
+            value,
+            layout,
+        });
+    }
 }

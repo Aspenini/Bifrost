@@ -206,3 +206,35 @@ fn decodes_float_conditional_select_but_not_half_precision() {
     );
     assert_eq!(op(0x1ee1_cc61), Operation::Unsupported); // fcsel h1,h3,h1,gt
 }
+
+#[test]
+fn decodes_vector_register_offset_transfers() {
+    use bifrost_decoder_arm64::AddressExtend;
+
+    assert_eq!(
+        op(0x3ca4_7820), // str q0,[x1,x4,lsl #4]
+        Operation::VectorRegisterOffsetMemory {
+            reg: 0,
+            base: Reg::X(1),
+            index: Reg::X(4),
+            extend: AddressExtend::Doubleword,
+            scale: true,
+            size_log2: 4,
+            load: false,
+        }
+    );
+    assert_eq!(
+        op(0xbc6a_5962), // ldr s2,[x11,w10,uxtw #2]
+        Operation::VectorRegisterOffsetMemory {
+            reg: 2,
+            base: Reg::X(11),
+            index: Reg::X(10),
+            extend: AddressExtend::UnsignedWord,
+            scale: true,
+            size_log2: 2,
+            load: true,
+        }
+    );
+    assert_eq!(op(0x3c63_0820), Operation::Undefined); // reserved extend option
+    assert_eq!(op(0x7ce3_6820), Operation::Undefined); // 128-bit access with size 01
+}

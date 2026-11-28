@@ -423,6 +423,16 @@ pub enum Operation {
         load: bool,
         addressing: PairAddressing,
     },
+    /// B, H, S, D and Q loads and stores addressed by a base and an extended index.
+    VectorRegisterOffsetMemory {
+        reg: u8,
+        base: Reg,
+        index: Reg,
+        extend: AddressExtend,
+        scale: bool,
+        size_log2: u8,
+        load: bool,
+    },
     VectorMemory {
         reg: u8,
         base: Reg,

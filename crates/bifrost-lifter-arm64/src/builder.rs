@@ -336,6 +336,28 @@ impl Builder {
         }
     }
 
+    /// Adds an extended index, scaled by the access size when `scale` is set, to the base.
+    pub(super) fn register_offset_address(
+        &mut self,
+        base: Reg,
+        index: Reg,
+        extend: AddressExtend,
+        scale: bool,
+        size_log2: u8,
+        load: bool,
+    ) -> ValueId {
+        let base = self.memory_base(base, load);
+        let index = self.read(index);
+        let index = self.extend_word(index, extend);
+        let offset = self.shift_register(
+            index,
+            RegisterShift::Left,
+            if scale { size_log2 } else { 0 },
+            false,
+        );
+        self.binary(IntOp::Add, base, offset)
+    }
+
     pub(super) fn memory_base(&mut self, base: Reg, load: bool) -> ValueId {
         let value = self.read(base);
         if base == Reg::Sp {

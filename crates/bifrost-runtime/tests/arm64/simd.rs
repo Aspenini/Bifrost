@@ -249,15 +249,15 @@ fn scalar_and_vector_operations_preserve_bits_and_clear_unused_lanes() {
 /// and checks the final state of each run.
 fn run_on_both_backends(
     words: &[u32],
-    setup: impl Fn(&mut Arm64State),
-    check: impl Fn(&Arm64State),
+    setup: impl Fn(&mut Arm64State, &mut AddressSpace),
+    check: impl Fn(&Arm64State, &AddressSpace),
 ) {
     let execute = |#[allow(unused_variables)] jit: bool| {
         let (mut memory, mut thread) = memory_and_thread(words, Protection::ReadWrite);
         let CpuState::AArch64(cpu) = &mut thread.cpu else {
             unreachable!()
         };
-        setup(cpu);
+        setup(cpu, &mut memory);
         let budget = ExecutionBudget {
             instructions: words.len() as u64,
         };
@@ -291,7 +291,7 @@ fn run_on_both_backends(
         assert_eq!(stop, ExitReason::BudgetExhausted);
         let cpu = state(&thread);
         assert_eq!(cpu.pc, Addr(CODE.0 + 4 * words.len() as u64));
-        check(cpu);
+        check(cpu, &memory);
     };
     execute(false);
     #[cfg(all(
@@ -314,7 +314,7 @@ fn scalar_float_minimum_and_maximum_match_on_both_backends() {
     ];
     run_on_both_backends(
         &words,
-        |cpu| {
+        |cpu, _| {
             cpu.v.fill(u128::MAX);
             cpu.v[0] = u128::from(f32::NAN.to_bits()) | (u128::MAX << 32);
             cpu.v[1] = u128::from((-3.5f32).to_bits());
@@ -325,7 +325,7 @@ fn scalar_float_minimum_and_maximum_match_on_both_backends() {
             cpu.v[10] = u128::from(1.0f64.to_bits());
             cpu.v[11] = 0x7ff0_0000_0000_0007;
         },
-        |cpu| {
+        |cpu, _| {
             assert_eq!(cpu.v[2], u128::from((-3.5f32).to_bits()));
             assert_eq!(cpu.v[5], u128::from((-0.0f64).to_bits()));
             assert_eq!(cpu.v[6], u128::from(f32::NAN.to_bits()));
@@ -349,7 +349,7 @@ fn fixed_point_conversions_match_on_both_backends() {
     ];
     run_on_both_backends(
         &words,
-        |cpu| {
+        |cpu, _| {
             cpu.v[0] = u128::from((-1.75f64).to_bits());
             cpu.v[1] = u128::from(0.75f64.to_bits());
             cpu.v[2] = u128::from(15.0f32.to_bits()) | (u128::MAX << 32);
@@ -359,7 +359,7 @@ fn fixed_point_conversions_match_on_both_backends() {
             cpu.x[11] = u64::MAX;
             cpu.fpcr = 1 << 22; // Conversions to integer ignore the rounding mode.
         },
-        |cpu| {
+        |cpu, _| {
             assert_eq!(cpu.x[9], 0xf00);
             assert_eq!(cpu.x[11], u64::from((-448i32) as u32));
             assert_eq!(cpu.x[12], 0xc000_0000_0000_0000);
@@ -380,19 +380,60 @@ fn float_conditional_select_copies_one_source_and_clears_upper_bits() {
     ];
     run_on_both_backends(
         &words,
-        |cpu| {
+        |cpu, _| {
             cpu.v.fill(u128::MAX);
             cpu.v[1] = u128::from(1.0f32.to_bits()) | (u128::MAX << 32);
             cpu.v[3] = u128::from(2.0f64.to_bits()) | (u128::MAX << 64);
             cpu.v[6] = u128::from(6.0f64.to_bits());
             cpu.nzcv = 0x4000_0000;
         },
-        |cpu| {
+        |cpu, _| {
             assert_eq!(cpu.v[1], u128::from(1.0f32.to_bits()));
             assert_eq!(cpu.v[0], u128::from(1.0f32.to_bits()));
             assert_eq!(cpu.v[2], u128::from(2.0f64.to_bits()));
             assert_eq!(cpu.v[5], u128::from(6.0f64.to_bits()));
             assert_eq!(cpu.nzcv, 0x4000_0000);
+        },
+    );
+}
+
+#[test]
+fn vector_register_offset_transfers_extend_and_scale_the_index() {
+    let words = [
+        0xbc6a_5962, // ldr s2,[x11,w10,uxtw #2]
+        0x3ce3_6820, // ldr q0,[x1,x3]
+        0x3ca4_7820, // str q0,[x1,x4,lsl #4]
+        0xfc66_d825, // ldr d5,[x1,w6,sxtw #3]
+        0x7c28_6827, // str h7,[x1,x8]
+        0x3c6c_6829, // ldr b9,[x1,x12]
+    ];
+    let pattern: Vec<u8> = (0..32).collect();
+    run_on_both_backends(
+        &words,
+        |cpu, memory| {
+            memory.write(DATA, &pattern).unwrap();
+            cpu.v.fill(u128::MAX);
+            cpu.v[7] = 0xbeef;
+            cpu.x[3] = 16;
+            cpu.x[4] = 2;
+            // SXTW uses only the low word of the index.
+            cpu.x[6] = 0xdead_beef_0000_0005;
+            cpu.x[8] = 64;
+            // UXTW also ignores the upper word, while LSL uses all 64 bits.
+            cpu.x[10] = 0xffff_ffff_0000_0003;
+            cpu.x[11] = DATA.0;
+            cpu.x[12] = 3;
+        },
+        |cpu, memory| {
+            let mut bytes = [0; 66];
+            memory.read(DATA, &mut bytes).unwrap();
+            let quad = u128::from_le_bytes(pattern[16..32].try_into().unwrap());
+            assert_eq!(cpu.v[2], 0x0f0e_0d0c);
+            assert_eq!(cpu.v[0], quad);
+            assert_eq!(&bytes[32..48], &pattern[16..32]);
+            assert_eq!(cpu.v[5], 0x1f1e_1d1c_1b1a_1918);
+            assert_eq!(&bytes[64..66], &[0xef, 0xbe]);
+            assert_eq!(cpu.v[9], 3);
         },
     );
 }
