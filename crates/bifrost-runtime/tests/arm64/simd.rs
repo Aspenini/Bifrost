@@ -157,6 +157,10 @@ fn scalar_and_vector_operations_preserve_bits_and_clear_unused_lanes() {
         0x0e71_b9ef, // addv h15,v15.4h
         0x4e71_ba10, // addv h16,v16.8h
         0x4eb1_ba31, // addv s17,v17.4s
+        0x6e18_0400, // ins v0.d[1],v0.d[0]
+        0x6e1f_47e3, // ins v3.b[15],v31.b[8]
+        0x6e16_0622, // ins v2.h[5],v17.h[0]
+        0x6e14_6644, // ins v4.s[2],v18.s[3]
     ];
     let execute = |#[allow(unused_variables)] jit: bool| {
         let (mut memory, mut thread) = memory_and_thread(&words, Protection::ReadWrite);
@@ -172,6 +176,7 @@ fn scalar_and_vector_operations_preserve_bits_and_clear_unused_lanes() {
             unreachable!()
         };
         cpu.v.fill(u128::MAX);
+        cpu.v[18] = 0xface_1234_u128 << 96;
         let budget = ExecutionBudget {
             instructions: words.len() as u64,
         };
@@ -206,10 +211,13 @@ fn scalar_and_vector_operations_preserve_bits_and_clear_unused_lanes() {
         let cpu = state(&thread);
         assert_eq!(cpu.x[1], DATA.0 + 48);
         assert_eq!(cpu.x[8], value);
-        assert_eq!(cpu.v[0], u128::from(value));
-        assert_eq!(cpu.v[2], 0x0404_0302_0103_0305);
-        assert_eq!(cpu.v[3], u128::from((-1.5f64).to_bits()));
-        assert_eq!(cpu.v[4], u128::from(value as u32));
+        assert_eq!(cpu.v[0], (u128::from(value) << 64) | u128::from(value));
+        assert_eq!(cpu.v[2], 0xfffc_u128 << 80 | 0x0404_0302_0103_0305);
+        assert_eq!(
+            cpu.v[3],
+            (0xffu128 << 120) | u128::from((-1.5f64).to_bits())
+        );
+        assert_eq!(cpu.v[4], 0xface_1234_u128 << 64 | u128::from(value as u32));
         assert_eq!(cpu.v[5], u128::from(2f32.to_bits()));
         assert_eq!(cpu.v[6], u128::from(lanes as u64));
         assert_eq!(cpu.v[7], lanes >> 64);

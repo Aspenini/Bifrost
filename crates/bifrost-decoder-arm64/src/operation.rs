@@ -446,6 +446,13 @@ pub enum Operation {
         vector: u8,
         bits: u128,
     },
+    CopyVectorLane {
+        dst: u8,
+        src: u8,
+        dst_lane: u8,
+        src_lane: u8,
+        size_log2: u8,
+    },
     VectorCountOnes {
         dst: u8,
         src: u8,

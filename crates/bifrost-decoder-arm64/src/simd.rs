@@ -22,6 +22,20 @@ pub(super) fn decode(word: u32) -> Option<Operation> {
             word: word >> 31 == 0,
         });
     }
+    if word & 0xffe0_8400 == 0x6e00_0400 {
+        let imm5 = ((word >> 16) & 31) as u8;
+        let size_log2 = imm5.trailing_zeros() as u8;
+        if size_log2 > 3 {
+            return Some(Operation::Unsupported);
+        }
+        return Some(Operation::CopyVectorLane {
+            dst: (word & 31) as u8,
+            src: ((word >> 5) & 31) as u8,
+            dst_lane: imm5 >> (size_log2 + 1),
+            src_lane: (((word >> 11) & 15) as u8) >> size_log2,
+            size_log2,
+        });
+    }
     if word & 0xbfff_fc00 == 0x0e20_5800 {
         return Some(Operation::VectorCountOnes {
             dst: (word & 31) as u8,

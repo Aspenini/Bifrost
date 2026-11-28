@@ -62,6 +62,36 @@ pub(super) fn lift(ir: &mut Builder, instruction: DecodedInstruction) -> Option<
             }
             ir.next(next)
         }
+        Operation::CopyVectorLane {
+            dst,
+            src,
+            dst_lane,
+            src_lane,
+            size_log2,
+        } => {
+            let src = Register::Arm64(Arm64Reg::V(src));
+            let dst = Register::Arm64(Arm64Reg::V(dst));
+            let source = ir.value(|out| Op::ReadRegister { out, register: src });
+            let vector = ir.value(|out| Op::ReadRegister { out, register: dst });
+            let ty = [Type::I8, Type::I16, Type::I32, Type::I64][usize::from(size_log2)];
+            let value = ir.value(|out| Op::VectorExtract {
+                out,
+                vector: source,
+                lane: src_lane,
+                ty,
+            });
+            let value = ir.value(|out| Op::VectorInsert {
+                out,
+                vector,
+                lane: dst_lane,
+                value,
+            });
+            ir.emit(Op::WriteRegister {
+                register: dst,
+                value,
+            });
+            ir.next(next)
+        }
         Operation::VectorCountOnes {
             dst,
             src,
