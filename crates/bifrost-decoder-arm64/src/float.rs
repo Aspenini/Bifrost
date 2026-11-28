@@ -89,6 +89,7 @@ pub(super) fn decode(word: u32) -> Option<Operation> {
             double: word & (1 << 22) != 0,
             signed: word & (1 << 16) == 0,
             lanes: 0,
+            fraction_bits: 0,
         }));
     }
     if word & 0x7fbe_fc00 == 0x1e38_0000 {
@@ -99,7 +100,42 @@ pub(super) fn decode(word: u32) -> Option<Operation> {
             double: word & (1 << 22) != 0,
             signed: word & (1 << 16) == 0,
             lanes: 0,
+            fraction_bits: 0,
         }));
+    }
+    // Fixed-point conversions between W/X registers and S/D registers.
+    if matches!(word & 0x7fbe_0000, 0x1e02_0000 | 0x1e18_0000) {
+        let scale = ((word >> 10) & 63) as u8;
+        let gpr_word = word >> 31 == 0;
+        if gpr_word && scale < 32 {
+            return Some(Operation::Undefined);
+        }
+        let dst = (word & 31) as u8;
+        let src = ((word >> 5) & 31) as u8;
+        let double = word & (1 << 22) != 0;
+        let signed = word & (1 << 16) == 0;
+        let fraction_bits = 64 - scale;
+        return Some(if word & (1 << 20) == 0 {
+            Operation::IntegerToFloat(IntegerToFloat {
+                dst,
+                src,
+                word: gpr_word,
+                double,
+                signed,
+                lanes: 0,
+                fraction_bits,
+            })
+        } else {
+            Operation::FloatToInteger(FloatToInteger {
+                dst,
+                src,
+                word: gpr_word,
+                double,
+                signed,
+                lanes: 0,
+                fraction_bits,
+            })
+        });
     }
     let conversion = word & 0x9fbf_fc00;
     if matches!(
@@ -130,6 +166,7 @@ pub(super) fn decode(word: u32) -> Option<Operation> {
                 double,
                 signed,
                 lanes,
+                fraction_bits: 0,
             })
         } else {
             Operation::FloatToInteger(FloatToInteger {
@@ -139,6 +176,7 @@ pub(super) fn decode(word: u32) -> Option<Operation> {
                 double,
                 signed,
                 lanes,
+                fraction_bits: 0,
             })
         });
     }

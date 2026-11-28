@@ -31,6 +31,8 @@ pub struct IntegerToFloat {
     pub signed: bool,
     /// Zero selects a general-purpose source. Otherwise this is the SIMD lane count.
     pub lanes: u8,
+    /// The source is a fixed-point value with this many fractional bits.
+    pub fraction_bits: u8,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -42,6 +44,8 @@ pub struct FloatToInteger {
     pub signed: bool,
     /// Zero selects a general-purpose destination. Otherwise this is the SIMD lane count.
     pub lanes: u8,
+    /// The destination is a fixed-point value with this many fractional bits.
+    pub fraction_bits: u8,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

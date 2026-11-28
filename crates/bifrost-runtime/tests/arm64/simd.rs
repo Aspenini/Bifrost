@@ -245,30 +245,19 @@ fn scalar_and_vector_operations_preserve_bits_and_clear_unused_lanes() {
     execute(true);
 }
 
-#[test]
-fn scalar_float_minimum_and_maximum_match_on_both_backends() {
-    let words = [
-        0x1e21_6802, // fmaxnm s2,s0,s1 (quiet NaN in s0)
-        0x1e64_7865, // fminnm d5,d3,d4
-        0x1e21_4806, // fmax s6,s0,s1 (propagates the quiet NaN)
-        0x1e64_5867, // fmin d7,d3,d4
-        0x1e29_5908, // fmin s8,s8,s9 (zeros of opposite sign)
-        0x1e6b_694a, // fmaxnm d10,d10,d11 (signaling NaN in d11)
-    ];
+/// Runs the words from `CODE` on the interpreter and, where available, the JIT,
+/// and checks the final state of each run.
+fn run_on_both_backends(
+    words: &[u32],
+    setup: impl Fn(&mut Arm64State),
+    check: impl Fn(&Arm64State),
+) {
     let execute = |#[allow(unused_variables)] jit: bool| {
-        let (mut memory, mut thread) = memory_and_thread(&words, Protection::ReadWrite);
+        let (mut memory, mut thread) = memory_and_thread(words, Protection::ReadWrite);
         let CpuState::AArch64(cpu) = &mut thread.cpu else {
             unreachable!()
         };
-        cpu.v.fill(u128::MAX);
-        cpu.v[0] = u128::from(f32::NAN.to_bits()) | (u128::MAX << 32);
-        cpu.v[1] = u128::from((-3.5f32).to_bits());
-        cpu.v[3] = u128::from((-0.0f64).to_bits());
-        cpu.v[4] = u128::from(0.0f64.to_bits()) | (u128::MAX << 64);
-        cpu.v[8] = u128::from(0.0f32.to_bits());
-        cpu.v[9] = u128::from((-0.0f32).to_bits());
-        cpu.v[10] = u128::from(1.0f64.to_bits());
-        cpu.v[11] = 0x7ff0_0000_0000_0007;
+        setup(cpu);
         let budget = ExecutionBudget {
             instructions: words.len() as u64,
         };
@@ -302,14 +291,7 @@ fn scalar_float_minimum_and_maximum_match_on_both_backends() {
         assert_eq!(stop, ExitReason::BudgetExhausted);
         let cpu = state(&thread);
         assert_eq!(cpu.pc, Addr(CODE.0 + 4 * words.len() as u64));
-        assert_eq!(cpu.v[2], u128::from((-3.5f32).to_bits()));
-        assert_eq!(cpu.v[5], u128::from((-0.0f64).to_bits()));
-        assert_eq!(cpu.v[6], u128::from(f32::NAN.to_bits()));
-        assert_eq!(cpu.v[7], u128::from((-0.0f64).to_bits()));
-        assert_eq!(cpu.v[8], u128::from((-0.0f32).to_bits()));
-        assert_eq!(cpu.v[10], 0x7ff8_0000_0000_0007);
-        // Only the signaling NaN raises an exception.
-        assert_eq!(cpu.fpsr, 1);
+        check(cpu);
     };
     execute(false);
     #[cfg(all(
@@ -319,6 +301,75 @@ fn scalar_float_minimum_and_maximum_match_on_both_backends() {
     ))]
     execute(true);
 }
+
+#[test]
+fn scalar_float_minimum_and_maximum_match_on_both_backends() {
+    let words = [
+        0x1e21_6802, // fmaxnm s2,s0,s1 (quiet NaN in s0)
+        0x1e64_7865, // fminnm d5,d3,d4
+        0x1e21_4806, // fmax s6,s0,s1 (propagates the quiet NaN)
+        0x1e64_5867, // fmin d7,d3,d4
+        0x1e29_5908, // fmin s8,s8,s9 (zeros of opposite sign)
+        0x1e6b_694a, // fmaxnm d10,d10,d11 (signaling NaN in d11)
+    ];
+    run_on_both_backends(
+        &words,
+        |cpu| {
+            cpu.v.fill(u128::MAX);
+            cpu.v[0] = u128::from(f32::NAN.to_bits()) | (u128::MAX << 32);
+            cpu.v[1] = u128::from((-3.5f32).to_bits());
+            cpu.v[3] = u128::from((-0.0f64).to_bits());
+            cpu.v[4] = u128::from(0.0f64.to_bits()) | (u128::MAX << 64);
+            cpu.v[8] = u128::from(0.0f32.to_bits());
+            cpu.v[9] = u128::from((-0.0f32).to_bits());
+            cpu.v[10] = u128::from(1.0f64.to_bits());
+            cpu.v[11] = 0x7ff0_0000_0000_0007;
+        },
+        |cpu| {
+            assert_eq!(cpu.v[2], u128::from((-3.5f32).to_bits()));
+            assert_eq!(cpu.v[5], u128::from((-0.0f64).to_bits()));
+            assert_eq!(cpu.v[6], u128::from(f32::NAN.to_bits()));
+            assert_eq!(cpu.v[7], u128::from((-0.0f64).to_bits()));
+            assert_eq!(cpu.v[8], u128::from((-0.0f32).to_bits()));
+            assert_eq!(cpu.v[10], 0x7ff8_0000_0000_0007);
+            // Only the signaling NaN raises an exception.
+            assert_eq!(cpu.fpsr, 1);
+        },
+    );
+}
+
+#[test]
+fn fixed_point_conversions_match_on_both_backends() {
+    let words = [
+        0x1e19_e049, // fcvtzu w9,s2,#8
+        0x1e58_e00b, // fcvtzs w11,d0,#8
+        0x9e59_002c, // fcvtzu x12,d1,#64
+        0x1e02_c10d, // scvtf s13,w8,#16
+        0x9e43_f14e, // ucvtf d14,x10,#4
+    ];
+    run_on_both_backends(
+        &words,
+        |cpu| {
+            cpu.v[0] = u128::from((-1.75f64).to_bits());
+            cpu.v[1] = u128::from(0.75f64.to_bits());
+            cpu.v[2] = u128::from(15.0f32.to_bits()) | (u128::MAX << 32);
+            cpu.x[8] = 0xffff_ffff_fffe_8000; // W8 is -1.5 in 16.16 fixed point.
+            cpu.x[10] = 0x29;
+            cpu.x[9] = u64::MAX;
+            cpu.x[11] = u64::MAX;
+            cpu.fpcr = 1 << 22; // Conversions to integer ignore the rounding mode.
+        },
+        |cpu| {
+            assert_eq!(cpu.x[9], 0xf00);
+            assert_eq!(cpu.x[11], u64::from((-448i32) as u32));
+            assert_eq!(cpu.x[12], 0xc000_0000_0000_0000);
+            assert_eq!(cpu.v[13], u128::from((-1.5f32).to_bits()));
+            assert_eq!(cpu.v[14], u128::from(2.5625f64.to_bits()));
+            assert_eq!(cpu.fpsr, 0);
+        },
+    );
+}
+
 #[test]
 fn vector_pair_transfers_preserve_all_bits_and_fault_before_writeback() {
     let execute = |#[allow(unused_variables)] jit: bool, crossing_page: bool| {

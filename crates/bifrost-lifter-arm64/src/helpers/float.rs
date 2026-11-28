@@ -60,7 +60,8 @@ pub(super) fn integer_to_float(
         } else {
             (cpu.v[src] >> shift) as u64
         };
-        let (bits, status) = integer_lane_to_float(format, bits, op.signed, op.word, cpu.fpcr);
+        let (bits, status) =
+            integer_lane_to_float(format, bits, op.signed, op.word, op.fraction_bits, cpu.fpcr);
         result |= u128::from(bits) << shift;
         flags |= status;
     }
@@ -74,6 +75,7 @@ fn integer_lane_to_float(
     register: u64,
     signed: bool,
     word: bool,
+    fraction_bits: u8,
     fpcr: u32,
 ) -> (u64, u32) {
     let (sign, magnitude) = match (signed, word) {
@@ -92,7 +94,15 @@ fn integer_lane_to_float(
         (0, 0)
     } else {
         let top = (63 - magnitude.leading_zeros()) as usize;
-        format.round(Wide::shifted(u128::from(magnitude), 0), top, 0, sign, fpcr)
+        // The least significant source bit has weight 2^-fraction_bits.
+        let base = -i32::from(fraction_bits);
+        format.round(
+            Wide::shifted(u128::from(magnitude), 0),
+            top,
+            base,
+            sign,
+            fpcr,
+        )
     }
 }
 
@@ -123,7 +133,8 @@ pub(super) fn float_to_integer(
     for lane in 0..op.lanes.max(1) {
         let shift = u32::from(lane) * width;
         let operand = format.unpack_input((src >> shift) as u64, cpu.fpcr, &mut cpu.fpsr);
-        let (integer, flags) = float_lane_to_integer(format, operand, width, op.signed);
+        let (integer, flags) =
+            float_lane_to_integer(format, operand, width, op.signed, op.fraction_bits);
         let bits = if op.word {
             u64::from(integer as u32)
         } else {
@@ -140,11 +151,19 @@ pub(super) fn float_to_integer(
     Ok(())
 }
 
-fn float_lane_to_integer(format: Format, operand: Operand, width: u32, signed: bool) -> (u64, u32) {
+fn float_lane_to_integer(
+    format: Format,
+    operand: Operand,
+    width: u32,
+    signed: bool,
+    fraction_bits: u8,
+) -> (u64, u32) {
     if format.is_nan(operand) {
         (0, INVALID)
     } else {
+        // Scaling by 2^fraction_bits is exact, so it only moves the binary point.
         let (fraction, exponent) = format.finite(operand);
+        let exponent = exponent + i32::from(fraction_bits);
         let (magnitude, inexact) =
             if operand.exponent == format.infinity_exponent() || exponent >= 64 {
                 (u128::MAX, false)
@@ -1102,11 +1121,74 @@ mod tests {
                     double: true,
                     signed,
                     lanes: 0,
+                    fraction_bits: 0,
                 },
             )
             .unwrap();
             assert_eq!(cpu.x[0], expected);
             assert_eq!(cpu.fpsr, flags);
+        }
+    }
+
+    #[test]
+    fn fixed_point_conversions_scale_by_the_fraction_bits() {
+        let convert = |value: f64, signed, word, fraction_bits, fpcr| {
+            let mut cpu = Arm64State {
+                fpcr,
+                ..Default::default()
+            };
+            cpu.v[1] = u128::from(value.to_bits());
+            float_to_integer(
+                &mut cpu,
+                FloatToInteger {
+                    dst: 0,
+                    src: 1,
+                    word,
+                    double: true,
+                    signed,
+                    lanes: 0,
+                    fraction_bits,
+                },
+            )
+            .unwrap();
+            (cpu.x[0], cpu.fpsr)
+        };
+        // Rounding is always toward zero, independent of FPCR.RMode.
+        assert_eq!(convert(15.0, false, true, 8, 0), (0xf00, 0));
+        assert_eq!(convert(1.999, false, true, 8, 1 << 22), (0x1ff, INEXACT));
+        assert_eq!(convert(-2.5, true, false, 4, 0), ((-40i64) as u64, 0));
+        assert_eq!(convert(-0.01, true, true, 1, 0), (0, INEXACT));
+        assert_eq!(
+            convert(256.0, false, true, 24, 0),
+            (u64::from(u32::MAX), INVALID)
+        );
+        assert_eq!(convert(0.5, false, false, 64, 0), (1 << 63, 0));
+        assert_eq!(convert(-1.0, true, true, 32, 0), (0x8000_0000, INVALID));
+
+        let mut cpu = Arm64State::default();
+        for (bits, signed, word, fraction_bits, expected, flags) in [
+            (0xf00, false, true, 8, 15.0f32, 0),
+            ((-40i64) as u64, true, false, 4, -2.5, 0),
+            (u64::from(u32::MAX), false, true, 32, 1.0, INEXACT),
+            (1, true, false, 64, 2.0f32.powi(-64), 0),
+        ] {
+            cpu.fpsr = 0;
+            cpu.x[1] = bits;
+            integer_to_float(
+                &mut cpu,
+                IntegerToFloat {
+                    dst: 0,
+                    src: 1,
+                    word,
+                    double: false,
+                    signed,
+                    lanes: 0,
+                    fraction_bits,
+                },
+            )
+            .unwrap();
+            assert_eq!(cpu.v[0], u128::from(expected.to_bits()), "{bits:#x}");
+            assert_eq!(cpu.fpsr, flags, "{bits:#x}");
         }
     }
 

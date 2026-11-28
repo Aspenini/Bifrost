@@ -158,3 +158,36 @@ fn decodes_scalar_float_minimum_and_maximum_but_not_half_precision() {
     }
     assert_eq!(op(0x1ee1_6802), Operation::Unsupported); // fmaxnm h2,h0,h1
 }
+
+#[test]
+fn decodes_fixed_point_conversions_with_their_fraction_bits() {
+    use bifrost_decoder_arm64::{FloatToInteger, IntegerToFloat};
+
+    assert_eq!(
+        op(0x1e19_e049), // fcvtzu w9,s2,#8
+        Operation::FloatToInteger(FloatToInteger {
+            dst: 9,
+            src: 2,
+            word: true,
+            double: false,
+            signed: false,
+            lanes: 0,
+            fraction_bits: 8,
+        })
+    );
+    assert_eq!(
+        op(0x9e42_0020), // scvtf d0,x1,#64
+        Operation::IntegerToFloat(IntegerToFloat {
+            dst: 0,
+            src: 1,
+            word: false,
+            double: true,
+            signed: true,
+            lanes: 0,
+            fraction_bits: 64,
+        })
+    );
+    // W-register forms allow at most 32 fractional bits.
+    assert_eq!(op(0x1e18_7c00), Operation::Undefined); // fcvtzs w0,s0,#33
+    assert_eq!(op(0x1ed8_e049), Operation::Unsupported); // fcvtzs w9,h2,#8
+}
