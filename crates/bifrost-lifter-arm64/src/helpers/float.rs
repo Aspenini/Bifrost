@@ -253,31 +253,13 @@ pub(super) fn compare(cpu: &mut Arm64State, op: FloatCompare) -> Result<(), Help
         cpu.fpcr,
         &mut cpu.fpsr,
     );
-    let sign = format.sign_bit(true);
     let order = if format.is_nan(lhs) || format.is_nan(rhs) {
-        let signaling =
-            |value| format.is_nan(value) && value.fraction & (1 << (format.fraction - 1)) == 0;
-        if op.signal_quiet_nan || signaling(lhs) || signaling(rhs) {
+        if op.signal_quiet_nan || format.is_signaling(lhs) || format.is_signaling(rhs) {
             cpu.fpsr |= INVALID;
         }
         None
-    } else if (lhs.bits | rhs.bits) & !sign == 0 {
-        Some(Ordering::Equal)
     } else {
-        let key = |value: Operand| {
-            if value.sign {
-                !value.bits
-            } else {
-                value.bits | sign
-            }
-        };
-        // Positive and negative use separate ranges because binary32 uses a 32-bit sign.
-        let order = match (lhs.sign, rhs.sign) {
-            (true, false) => Ordering::Less,
-            (false, true) => Ordering::Greater,
-            _ => key(lhs).cmp(&key(rhs)),
-        };
-        Some(order)
+        Some(format.order(lhs, rhs))
     };
     cpu.nzcv = match order {
         Some(Ordering::Less) => 0b1000,
@@ -377,6 +359,10 @@ pub(super) fn binary(cpu: &mut Arm64State, op: FloatBinary) -> Result<(), Helper
             // FMA examines the addend first when selecting a NaN payload.
             format.fma(rhs, one, lhs, cpu.fpcr)
         }
+        FloatBinaryKind::Maximum
+        | FloatBinaryKind::Minimum
+        | FloatBinaryKind::MaximumNumber
+        | FloatBinaryKind::MinimumNumber => format.min_max(lhs, rhs, op.kind, cpu.fpcr),
     };
     write_result(cpu, op.dst, bits, flags | input_flags);
     Ok(())
@@ -442,6 +428,90 @@ impl Format {
 
     fn is_nan(self, op: Operand) -> bool {
         op.exponent == self.infinity_exponent() && op.fraction != 0
+    }
+
+    fn is_signaling(self, op: Operand) -> bool {
+        self.is_nan(op) && op.fraction & (1 << (self.fraction - 1)) == 0
+    }
+
+    /// Orders two non-NaN operands, treating zeros of either sign as equal.
+    fn order(self, lhs: Operand, rhs: Operand) -> std::cmp::Ordering {
+        use std::cmp::Ordering;
+
+        let sign = self.sign_bit(true);
+        if (lhs.bits | rhs.bits) & !sign == 0 {
+            return Ordering::Equal;
+        }
+        let key = |value: Operand| {
+            if value.sign {
+                !value.bits
+            } else {
+                value.bits | sign
+            }
+        };
+        // Positive and negative use separate ranges because binary32 uses a 32-bit sign.
+        match (lhs.sign, rhs.sign) {
+            (true, false) => Ordering::Less,
+            (false, true) => Ordering::Greater,
+            _ => key(lhs).cmp(&key(rhs)),
+        }
+    }
+
+    /// Selects the first signaling NaN, then the first quiet NaN, in operand order.
+    fn process_nans(self, operands: [Operand; 2], fpcr: u32) -> Option<(u64, u32)> {
+        let quiet = 1 << (self.fraction - 1);
+        let (nan, flags) = match operands.into_iter().find(|&op| self.is_signaling(op)) {
+            Some(nan) => (nan, INVALID),
+            None => (operands.into_iter().find(|&op| self.is_nan(op))?, 0),
+        };
+        let bits = if fpcr & DEFAULT_NAN != 0 {
+            self.infinity(false) | quiet
+        } else {
+            nan.bits | quiet
+        };
+        Some((bits, flags))
+    }
+
+    /// The Arm FPMax, FPMin, FPMaxNum and FPMinNum operations on unpacked inputs.
+    fn min_max(self, lhs: Operand, rhs: Operand, kind: FloatBinaryKind, fpcr: u32) -> (u64, u32) {
+        let maximum = matches!(
+            kind,
+            FloatBinaryKind::Maximum | FloatBinaryKind::MaximumNumber
+        );
+        let (mut lhs, mut rhs) = (lhs, rhs);
+        if matches!(
+            kind,
+            FloatBinaryKind::MaximumNumber | FloatBinaryKind::MinimumNumber
+        ) {
+            // A single quiet NaN becomes the infinity that loses the comparison.
+            let quiet_nan = |op| self.is_nan(op) && !self.is_signaling(op);
+            let losing = self.unpack(self.infinity(maximum));
+            match (quiet_nan(lhs), quiet_nan(rhs)) {
+                (true, false) => lhs = losing,
+                (false, true) => rhs = losing,
+                _ => {}
+            }
+        }
+        if let Some(result) = self.process_nans([lhs, rhs], fpcr) {
+            return result;
+        }
+        let order = self.order(lhs, rhs);
+        if order.is_eq() && (lhs.bits | rhs.bits) & !self.sign_bit(true) == 0 {
+            // Maximum prefers +0 and minimum prefers -0.
+            let sign = if maximum {
+                lhs.sign && rhs.sign
+            } else {
+                lhs.sign || rhs.sign
+            };
+            return (self.sign_bit(sign), 0);
+        }
+        // Inputs are already flushed, so the selected operand is exact.
+        let select_lhs = if maximum {
+            order.is_gt()
+        } else {
+            order.is_lt()
+        };
+        (if select_lhs { lhs.bits } else { rhs.bits }, 0)
     }
 
     fn square_root(self, value: Operand, fpcr: u32) -> (u64, u32) {
@@ -770,6 +840,164 @@ mod tests {
         .unwrap();
         assert_eq!(cpu.nzcv, 0x3000_0000);
         assert_eq!(cpu.fpsr, INVALID);
+    }
+
+    #[test]
+    fn minimum_and_maximum_follow_arm_nan_and_signed_zero_rules() {
+        use FloatBinaryKind::{Maximum, MaximumNumber, Minimum, MinimumNumber};
+
+        let quiet = f32::NAN.to_bits() | 0x1234;
+        let signaling = 0x7f80_0042_u32;
+        let negative_zero = (-0.0f32).to_bits();
+        let denormal = 1u32;
+        for (kind, lhs, rhs, fpcr, expected, flags) in [
+            (
+                Maximum,
+                1.5f32.to_bits(),
+                (-2.0f32).to_bits(),
+                0,
+                1.5f32.to_bits(),
+                0,
+            ),
+            (
+                Minimum,
+                1.5f32.to_bits(),
+                (-2.0f32).to_bits(),
+                0,
+                (-2.0f32).to_bits(),
+                0,
+            ),
+            (Maximum, negative_zero, 0, 0, 0, 0),
+            (Minimum, 0, negative_zero, 0, negative_zero, 0),
+            (Maximum, negative_zero, negative_zero, 0, negative_zero, 0),
+            (
+                Maximum,
+                f32::NEG_INFINITY.to_bits(),
+                3.0f32.to_bits(),
+                0,
+                3.0f32.to_bits(),
+                0,
+            ),
+            (
+                Minimum,
+                f32::INFINITY.to_bits(),
+                3.0f32.to_bits(),
+                0,
+                3.0f32.to_bits(),
+                0,
+            ),
+            // FMAX and FMIN propagate the first quiet NaN.
+            (Maximum, 1.0f32.to_bits(), quiet, 0, quiet, 0),
+            (Minimum, quiet, quiet ^ 1, 0, quiet, 0),
+            // A signaling NaN wins over an earlier quiet NaN and is quieted.
+            (Maximum, quiet, signaling, 0, signaling | 1 << 22, INVALID),
+            (
+                Maximum,
+                quiet,
+                signaling,
+                DEFAULT_NAN,
+                f32::NAN.to_bits(),
+                INVALID,
+            ),
+            // FMAXNM and FMINNM return the number when one operand is a quiet NaN.
+            (
+                MaximumNumber,
+                quiet,
+                (-7.0f32).to_bits(),
+                0,
+                (-7.0f32).to_bits(),
+                0,
+            ),
+            (
+                MinimumNumber,
+                7.0f32.to_bits(),
+                quiet,
+                0,
+                7.0f32.to_bits(),
+                0,
+            ),
+            (
+                MaximumNumber,
+                quiet,
+                f32::NEG_INFINITY.to_bits(),
+                0,
+                f32::NEG_INFINITY.to_bits(),
+                0,
+            ),
+            (MaximumNumber, quiet, quiet ^ 1, 0, quiet, 0),
+            (
+                MinimumNumber,
+                quiet,
+                signaling,
+                0,
+                signaling | 1 << 22,
+                INVALID,
+            ),
+            (
+                MinimumNumber,
+                2.0f32.to_bits(),
+                signaling,
+                0,
+                signaling | 1 << 22,
+                INVALID,
+            ),
+            // Flushed denormal inputs compare as zeros of the same sign.
+            (MaximumNumber, denormal, negative_zero, 0, denormal, 0),
+            (
+                MaximumNumber,
+                denormal,
+                negative_zero,
+                FLUSH_TO_ZERO,
+                0,
+                INPUT_DENORMAL,
+            ),
+            (
+                MinimumNumber,
+                denormal | 1 << 31,
+                0,
+                FLUSH_TO_ZERO,
+                negative_zero,
+                INPUT_DENORMAL,
+            ),
+        ] {
+            let mut cpu = Arm64State {
+                fpcr,
+                ..Default::default()
+            };
+            cpu.v[0] = u128::MAX;
+            cpu.v[1] = u128::from(lhs) | (u128::MAX << 64);
+            cpu.v[2] = u128::from(rhs);
+            binary(
+                &mut cpu,
+                FloatBinary {
+                    dst: 0,
+                    lhs: 1,
+                    rhs: 2,
+                    double: false,
+                    kind,
+                },
+            )
+            .unwrap();
+            assert_eq!(cpu.v[0], u128::from(expected), "{kind:?} {lhs:#x} {rhs:#x}");
+            assert_eq!(cpu.fpsr, flags, "{kind:?} {lhs:#x} {rhs:#x}");
+        }
+
+        let mut cpu = Arm64State::default();
+        cpu.v[1] = u128::from(f64::NAN.to_bits());
+        cpu.v[2] = u128::from((-0.25f64).to_bits());
+        binary(
+            &mut cpu,
+            FloatBinary {
+                dst: 0,
+                lhs: 1,
+                rhs: 2,
+                double: true,
+                kind: MinimumNumber,
+            },
+        )
+        .unwrap();
+        assert_eq!(cpu.v[0], u128::from((-0.25f64).to_bits()));
+        assert_eq!(cpu.fpsr, 0);
     }
 
     #[test]

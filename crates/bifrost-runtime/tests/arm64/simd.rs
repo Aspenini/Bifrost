@@ -246,6 +246,80 @@ fn scalar_and_vector_operations_preserve_bits_and_clear_unused_lanes() {
 }
 
 #[test]
+fn scalar_float_minimum_and_maximum_match_on_both_backends() {
+    let words = [
+        0x1e21_6802, // fmaxnm s2,s0,s1 (quiet NaN in s0)
+        0x1e64_7865, // fminnm d5,d3,d4
+        0x1e21_4806, // fmax s6,s0,s1 (propagates the quiet NaN)
+        0x1e64_5867, // fmin d7,d3,d4
+        0x1e29_5908, // fmin s8,s8,s9 (zeros of opposite sign)
+        0x1e6b_694a, // fmaxnm d10,d10,d11 (signaling NaN in d11)
+    ];
+    let execute = |#[allow(unused_variables)] jit: bool| {
+        let (mut memory, mut thread) = memory_and_thread(&words, Protection::ReadWrite);
+        let CpuState::AArch64(cpu) = &mut thread.cpu else {
+            unreachable!()
+        };
+        cpu.v.fill(u128::MAX);
+        cpu.v[0] = u128::from(f32::NAN.to_bits()) | (u128::MAX << 32);
+        cpu.v[1] = u128::from((-3.5f32).to_bits());
+        cpu.v[3] = u128::from((-0.0f64).to_bits());
+        cpu.v[4] = u128::from(0.0f64.to_bits()) | (u128::MAX << 64);
+        cpu.v[8] = u128::from(0.0f32.to_bits());
+        cpu.v[9] = u128::from((-0.0f32).to_bits());
+        cpu.v[10] = u128::from(1.0f64.to_bits());
+        cpu.v[11] = 0x7ff0_0000_0000_0007;
+        let budget = ExecutionBudget {
+            instructions: words.len() as u64,
+        };
+        let run_interpreter = |memory: &mut AddressSpace, thread: &mut GuestThread| {
+            RawInterpreter::new(&target(), memory, &mut ())
+                .unwrap()
+                .run(thread, budget)
+                .unwrap()
+        };
+        #[cfg(all(
+            feature = "jit-cranelift",
+            any(target_arch = "x86_64", target_arch = "aarch64"),
+            any(target_os = "linux", target_os = "windows")
+        ))]
+        let stop = if jit {
+            use bifrost_runtime::raw::{RawJit, SystemJitMemory};
+            RawJit::new(&target(), &mut memory, &mut (), SystemJitMemory)
+                .unwrap()
+                .run(&mut thread, budget)
+                .unwrap()
+        } else {
+            run_interpreter(&mut memory, &mut thread)
+        };
+        #[cfg(not(all(
+            feature = "jit-cranelift",
+            any(target_arch = "x86_64", target_arch = "aarch64"),
+            any(target_os = "linux", target_os = "windows")
+        )))]
+        let stop = run_interpreter(&mut memory, &mut thread);
+
+        assert_eq!(stop, ExitReason::BudgetExhausted);
+        let cpu = state(&thread);
+        assert_eq!(cpu.pc, Addr(CODE.0 + 4 * words.len() as u64));
+        assert_eq!(cpu.v[2], u128::from((-3.5f32).to_bits()));
+        assert_eq!(cpu.v[5], u128::from((-0.0f64).to_bits()));
+        assert_eq!(cpu.v[6], u128::from(f32::NAN.to_bits()));
+        assert_eq!(cpu.v[7], u128::from((-0.0f64).to_bits()));
+        assert_eq!(cpu.v[8], u128::from((-0.0f32).to_bits()));
+        assert_eq!(cpu.v[10], 0x7ff8_0000_0000_0007);
+        // Only the signaling NaN raises an exception.
+        assert_eq!(cpu.fpsr, 1);
+    };
+    execute(false);
+    #[cfg(all(
+        feature = "jit-cranelift",
+        any(target_arch = "x86_64", target_arch = "aarch64"),
+        any(target_os = "linux", target_os = "windows")
+    ))]
+    execute(true);
+}
+#[test]
 fn vector_pair_transfers_preserve_all_bits_and_fault_before_writeback() {
     let execute = |#[allow(unused_variables)] jit: bool, crossing_page: bool| {
         let words = if crossing_page {

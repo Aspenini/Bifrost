@@ -50,6 +50,12 @@ pub enum FloatBinaryKind {
     Subtract,
     Multiply,
     Divide,
+    /// FMAX and FMIN propagate any NaN operand.
+    Maximum,
+    Minimum,
+    /// FMAXNM and FMINNM prefer a number over a single quiet NaN.
+    MaximumNumber,
+    MinimumNumber,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

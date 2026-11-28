@@ -66,6 +66,10 @@ pub(super) fn decode(word: u32) -> Option<Operation> {
         0x1e20_1800 => Some(FloatBinaryKind::Divide),
         0x1e20_2800 => Some(FloatBinaryKind::Add),
         0x1e20_3800 => Some(FloatBinaryKind::Subtract),
+        0x1e20_4800 => Some(FloatBinaryKind::Maximum),
+        0x1e20_5800 => Some(FloatBinaryKind::Minimum),
+        0x1e20_6800 => Some(FloatBinaryKind::MaximumNumber),
+        0x1e20_7800 => Some(FloatBinaryKind::MinimumNumber),
         _ => None,
     };
     if let Some(kind) = binary {

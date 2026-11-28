@@ -134,3 +134,27 @@ fn rejects_reserved_logical_immediate_masks() {
     assert_eq!(op(0xb240_fc00), Operation::Undefined); // all-one element
     assert_eq!(op(0xb200_fc00), Operation::Undefined); // no element size
 }
+
+#[test]
+fn decodes_scalar_float_minimum_and_maximum_but_not_half_precision() {
+    use bifrost_decoder_arm64::{FloatBinary, FloatBinaryKind};
+
+    for (word, double, kind) in [
+        (0x1e21_4806, false, FloatBinaryKind::Maximum), // fmax s6,s0,s1
+        (0x1e64_5867, true, FloatBinaryKind::Minimum),  // fmin d7,d3,d4
+        (0x1e21_6802, false, FloatBinaryKind::MaximumNumber), // fmaxnm s2,s0,s1
+        (0x1e64_7865, true, FloatBinaryKind::MinimumNumber), // fminnm d5,d3,d4
+    ] {
+        assert_eq!(
+            op(word),
+            Operation::FloatBinary(FloatBinary {
+                dst: (word & 31) as u8,
+                lhs: ((word >> 5) & 31) as u8,
+                rhs: ((word >> 16) & 31) as u8,
+                double,
+                kind,
+            })
+        );
+    }
+    assert_eq!(op(0x1ee1_6802), Operation::Unsupported); // fmaxnm h2,h0,h1
+}
