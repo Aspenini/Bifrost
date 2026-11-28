@@ -43,6 +43,25 @@ pub(super) fn decode(word: u32) -> Option<Operation> {
             full_width: word & (1 << 30) != 0,
         });
     }
+    let reverse = match word & 0xbf3f_fc00 {
+        0x0e20_0800 => Some(3), // REV64
+        0x2e20_0800 => Some(2), // REV32
+        0x0e20_1800 => Some(1), // REV16
+        _ => None,
+    };
+    if let Some(container_log2) = reverse {
+        let size_log2 = ((word >> 22) & 3) as u8;
+        if size_log2 >= container_log2 {
+            return Some(Operation::Undefined);
+        }
+        return Some(Operation::VectorReverse {
+            dst: (word & 31) as u8,
+            src: ((word >> 5) & 31) as u8,
+            size_log2,
+            container_log2,
+            full_width: word & (1 << 30) != 0,
+        });
+    }
     if word & 0xbf3f_fc00 == 0x0e31_b800 {
         let size_log2 = ((word >> 22) & 3) as u8;
         let full_width = word & (1 << 30) != 0;

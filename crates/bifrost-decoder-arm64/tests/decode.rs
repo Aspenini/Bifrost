@@ -238,3 +238,30 @@ fn decodes_vector_register_offset_transfers() {
     assert_eq!(op(0x3c63_0820), Operation::Undefined); // reserved extend option
     assert_eq!(op(0x7ce3_6820), Operation::Undefined); // 128-bit access with size 01
 }
+
+#[test]
+fn decodes_vector_element_reversal_within_its_container() {
+    assert_eq!(
+        op(0x0ea0_0800), // rev64 v0.2s,v0.2s
+        Operation::VectorReverse {
+            dst: 0,
+            src: 0,
+            size_log2: 2,
+            container_log2: 3,
+            full_width: false,
+        }
+    );
+    assert_eq!(
+        op(0x6e20_0841), // rev32 v1.16b,v2.16b
+        Operation::VectorReverse {
+            dst: 1,
+            src: 2,
+            size_log2: 0,
+            container_log2: 2,
+            full_width: true,
+        }
+    );
+    assert_eq!(op(0x0ee0_0800), Operation::Undefined); // rev64 with 64-bit elements
+    assert_eq!(op(0x6ea0_0841), Operation::Undefined); // rev32 with 32-bit elements
+    assert_eq!(op(0x4e60_1841), Operation::Undefined); // rev16 with 16-bit elements
+}

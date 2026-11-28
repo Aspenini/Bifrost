@@ -439,6 +439,32 @@ fn vector_register_offset_transfers_extend_and_scale_the_index() {
 }
 
 #[test]
+fn vector_element_reversal_permutes_lanes_and_clears_the_upper_half() {
+    let words = [
+        0x0ea0_0800, // rev64 v0.2s,v0.2s
+        0x4e20_0841, // rev64 v1.16b,v2.16b
+        0x6e60_0883, // rev32 v3.8h,v4.8h
+        0x0e20_18a5, // rev16 v5.8b,v5.8b
+    ];
+    let lanes = 0x0f0e_0d0c_0b0a_0908_0706_0504_0302_0100_u128;
+    run_on_both_backends(
+        &words,
+        |cpu, _| {
+            cpu.v[0] = (u128::MAX << 64) | 0x1111_1111_2222_2222;
+            cpu.v[2] = lanes;
+            cpu.v[4] = lanes;
+            cpu.v[5] = lanes;
+        },
+        |cpu, _| {
+            assert_eq!(cpu.v[0], 0x2222_2222_1111_1111);
+            assert_eq!(cpu.v[1], 0x0809_0a0b_0c0d_0e0f_0001_0203_0405_0607);
+            assert_eq!(cpu.v[3], 0x0d0c_0f0e_0908_0b0a_0504_0706_0100_0302);
+            assert_eq!(cpu.v[5], 0x0607_0405_0203_0001);
+        },
+    );
+}
+
+#[test]
 fn vector_pair_transfers_preserve_all_bits_and_fault_before_writeback() {
     let execute = |#[allow(unused_variables)] jit: bool, crossing_page: bool| {
         let words = if crossing_page {

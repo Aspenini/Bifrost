@@ -116,6 +116,25 @@ pub(super) fn lift(ir: &mut Builder, instruction: DecodedInstruction) -> Option<
             });
             ir.next(next)
         }
+        Operation::VectorReverse {
+            dst,
+            src,
+            size_log2,
+            container_log2,
+            full_width,
+        } => {
+            let register = Register::Arm64(Arm64Reg::V(src));
+            let source = ir.value(|out| Op::ReadRegister { out, register });
+            let lanes = (if full_width { 16 } else { 8 }) >> size_log2;
+            let flip = (1 << (container_log2 - size_log2)) - 1;
+            let mapping: Vec<_> = (0..lanes).map(|lane| Some((0, lane ^ flip))).collect();
+            let value = permute_lanes(ir, &[source], size_log2, &mapping);
+            ir.emit(Op::WriteRegister {
+                register: Register::Arm64(Arm64Reg::V(dst)),
+                value,
+            });
+            ir.next(next)
+        }
         Operation::VectorAddAcross {
             dst,
             src,
@@ -477,4 +496,38 @@ fn access_vector(ir: &mut Builder, reg: u8, address: ValueId, size_log2: u8, loa
             layout,
         });
     }
+}
+
+/// Builds a vector whose lane `i` is `sources[mapping[i].0]` lane `mapping[i].1`, with lanes of
+/// `1 << size_log2` bytes. `None` and lanes past the mapping are zero.
+fn permute_lanes(
+    ir: &mut Builder,
+    sources: &[ValueId],
+    size_log2: u8,
+    mapping: &[Option<(usize, u8)>],
+) -> ValueId {
+    let ty = [Type::I8, Type::I16, Type::I32, Type::I64][usize::from(size_log2)];
+    let mut vector = ir.value(|out| Op::Const {
+        out,
+        ty: Type::V128,
+        bits: 0,
+    });
+    for (lane, selection) in mapping.iter().enumerate() {
+        let Some((source, source_lane)) = *selection else {
+            continue;
+        };
+        let value = ir.value(|out| Op::VectorExtract {
+            out,
+            vector: sources[source],
+            lane: source_lane,
+            ty,
+        });
+        vector = ir.value(|out| Op::VectorInsert {
+            out,
+            vector,
+            lane: lane as u8,
+            value,
+        });
+    }
+    vector
 }

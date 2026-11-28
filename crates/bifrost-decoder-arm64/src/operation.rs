@@ -486,6 +486,14 @@ pub enum Operation {
         src: u8,
         full_width: bool,
     },
+    /// REV16, REV32 and REV64 reverse the elements within each container.
+    VectorReverse {
+        dst: u8,
+        src: u8,
+        size_log2: u8,
+        container_log2: u8,
+        full_width: bool,
+    },
     VectorAddAcross {
         dst: u8,
         src: u8,
