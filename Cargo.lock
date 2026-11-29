@@ -22,6 +22,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "bifrost-arch"
+version = "0.1.0"
+
+[[package]]
 name = "bifrost-bridge"
 version = "0.1.0"
 dependencies = [
