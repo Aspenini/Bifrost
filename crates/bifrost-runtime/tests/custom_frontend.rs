@@ -404,6 +404,11 @@ fn detached_executors_resume_with_their_translations() {
     }
 }
 
+#[cfg(all(
+    feature = "jit-cranelift",
+    any(target_arch = "x86_64", target_arch = "aarch64"),
+    any(target_os = "linux", target_os = "windows")
+))]
 /// Guest RAM with one device register at `DEVICE` that records writes and counts reads.
 struct DeviceMemory {
     ram: AddressSpace,
@@ -411,8 +416,18 @@ struct DeviceMemory {
     reads: std::cell::Cell<u8>,
 }
 
+#[cfg(all(
+    feature = "jit-cranelift",
+    any(target_arch = "x86_64", target_arch = "aarch64"),
+    any(target_os = "linux", target_os = "windows")
+))]
 const DEVICE: Addr = Addr(0x10f0);
 
+#[cfg(all(
+    feature = "jit-cranelift",
+    any(target_arch = "x86_64", target_arch = "aarch64"),
+    any(target_os = "linux", target_os = "windows")
+))]
 impl GuestMemoryRead for DeviceMemory {
     fn read(
         &self,
@@ -440,6 +455,11 @@ impl GuestMemoryRead for DeviceMemory {
     }
 }
 
+#[cfg(all(
+    feature = "jit-cranelift",
+    any(target_arch = "x86_64", target_arch = "aarch64"),
+    any(target_os = "linux", target_os = "windows")
+))]
 impl GuestMemory for DeviceMemory {
     fn write(
         &mut self,

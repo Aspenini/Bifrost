@@ -254,3 +254,69 @@ fn cycle_counters_must_be_64_bit_integers() {
         Some(1)
     );
 }
+
+#[test]
+fn engines_keep_executors_between_runs_and_follow_the_policy() {
+    use bifrost_runtime::{
+        core::{ExecutionPolicy, ExecutionStrategy, FallbackPolicy},
+        raw::Engine,
+    };
+    let frontend = Timed::new(true);
+    let mut strategies = vec![ExecutionStrategy::Interpreter];
+    if cfg!(all(
+        feature = "jit-cranelift",
+        any(target_arch = "x86_64", target_arch = "aarch64"),
+        any(target_os = "linux", target_os = "windows")
+    )) {
+        strategies.push(ExecutionStrategy::Jit);
+    }
+    for strategy in strategies {
+        let mut ram = memory(&LOOP);
+        let mut guest = thread(&frontend);
+        let mut engine =
+            Engine::new(&ExecutionPolicy::only(strategy), &frontend, &mut ram).unwrap();
+        assert_eq!(engine.strategy(), strategy);
+        for frame in 1..=5u64 {
+            let (exit, retired) = engine
+                .run(
+                    &frontend,
+                    &mut ram,
+                    &mut guest,
+                    ExecutionBudget {
+                        instructions: u64::MAX,
+                    },
+                    Some(frame * 1_000),
+                )
+                .unwrap();
+            assert_eq!(exit, ExitReason::BudgetExhausted);
+            assert_eq!(
+                retired, 100,
+                "50 iterations of two instructions per 1000 cycles"
+            );
+            // The machine owns its memory between runs.
+            let mut code = [0; 2];
+            ram.read(CODE, &mut code).unwrap();
+            assert_eq!(code, [0x02, 0x01]);
+        }
+        assert_eq!(read(&guest), (5_000, 250, CODE));
+    }
+    // Policies resolve against what this build and host provide.
+    let mut ram = memory(&LOOP);
+    let auto = ExecutionPolicy::new(
+        vec![ExecutionStrategy::Native, ExecutionStrategy::Interpreter],
+        FallbackPolicy::NextAvailable,
+    )
+    .unwrap();
+    assert_eq!(
+        Engine::new(&auto, &frontend, &mut ram).unwrap().strategy(),
+        ExecutionStrategy::Interpreter
+    );
+    assert!(matches!(
+        Engine::new(
+            &ExecutionPolicy::only(ExecutionStrategy::Aot),
+            &frontend,
+            &mut ram
+        ),
+        Err(ExecutionError::Policy(_))
+    ));
+}

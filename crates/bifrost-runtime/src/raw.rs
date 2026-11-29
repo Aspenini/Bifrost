@@ -20,9 +20,13 @@ use bifrost_ir::{
 use std::fmt;
 
 mod cache;
+#[cfg(feature = "interp")]
+mod engine;
 #[cfg(feature = "jit-cranelift")]
 mod jit;
 pub use cache::CacheStats;
+#[cfg(feature = "interp")]
+pub use engine::Engine;
 #[cfg(feature = "jit-cranelift")]
 pub use jit::{JitState, RawJit};
 
@@ -64,6 +68,8 @@ pub enum ExecutionError {
     /// Cycle deadlines need a frontend that reports instruction costs and a layout with a
     /// cycle counter.
     CyclesUnavailable,
+    /// An execution policy cannot be satisfied on this build and host.
+    Policy(bifrost_core::PolicyError),
 }
 
 impl fmt::Display for ExecutionError {
@@ -99,6 +105,7 @@ impl fmt::Display for ExecutionError {
             #[cfg(feature = "jit-cranelift")]
             Self::Jit(error) => error.fmt(f),
             Self::UnexpectedIrExit => f.write_str("translated block ended with an unexpected exit"),
+            Self::Policy(error) => write!(f, "execution policy: {error}"),
             Self::CyclesUnavailable => f.write_str(
                 "cycle deadlines need a frontend with instruction costs and a cycle counter",
             ),
