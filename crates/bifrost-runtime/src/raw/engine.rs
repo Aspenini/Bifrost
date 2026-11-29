@@ -23,7 +23,8 @@ enum State {
     Jit(Option<Box<Jit>>),
 }
 
-/// The executor of one guest CPU for a machine that owns the CPU's memory.
+/// The executor of one guest CPU for a machine that owns the CPU's memory. It is the primary
+/// execution API: [`RawInterpreter`] and [`super::RawJit`] are the building blocks it uses.
 ///
 /// Executors borrow guest memory, so a machine that owns its memory cannot keep one between
 /// runs. An `Engine` keeps the detached executor and attaches it to the machine's frontend

@@ -135,6 +135,9 @@ impl HostTarget {
     }
 }
 
+/// A shorthand for common execution policies, for command lines and simple embedders. Each
+/// mode converts into an [`ExecutionPolicy`]; use a policy directly for other orders or
+/// fallback rules.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 #[non_exhaustive]
 pub enum ExecMode {

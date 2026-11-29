@@ -32,6 +32,10 @@ Frontends that count cycles charge each instruction's cost to a cycle counter re
 
 Translations are keyed by the generation of their entry page, so code in switched banks stays cached. Machines run a tiered JIT through `raw::Engine`, which interprets blocks until they are hot. See [ADR 0012](adr/0012-tiered-jit-and-generation-keyed-caches.md).
 
+`Op::ExitIf` ends a block early, so frontends express conditional effects and compiled blocks check cycle deadlines between instructions. Guest memory can end a run after a write that makes an interrupt due. See [ADR 0013](adr/0013-side-exits-and-deadline-checks.md).
+
+Both executors run `bifrost_ir::optimize` on every block, and compiled code keeps registers in SSA values within a block. See [ADR 0014](adr/0014-ir-optimization-and-register-caching.md). The built-in instruction sets run as frontends, like custom ones ([ADR 0015](adr/0015-built-in-isas-as-frontends.md)). [ADR 0016](adr/0016-measured-dispatch-and-memory-costs.md) records what dispatch and memory accesses cost.
+
 `bifrost-sysops` expresses host services as typed operations that a `HostAdapter` performs: the sandboxed `StdHost`, the deterministic `VirtualHost`, or a `Replay` of a recorded `Journal`. See [ADR 0007](adr/0007-system-operations-and-host-adapters.md).
 
 `bifrost-graphics`, `bifrost-shader` and `bifrost-cache` give machines optional video output, a guest shader IR with a WGSL backend, and artifact caches keyed by everything that determines an artifact. See [ADR 0008](adr/0008-graphics-shaders-and-caching.md).

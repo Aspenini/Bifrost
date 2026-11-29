@@ -1,8 +1,9 @@
 //! High-level capability discovery for the components selected by Cargo features.
 
 use bifrost_core::{
-    Capability, CapabilityProvider, CapabilityRegistry, ExecMode, ExecutableMemoryPolicy, GuestIsa,
-    GuestOs, GuestTarget, HostTarget, SupportLevel,
+    Capability, CapabilityProvider, CapabilityRegistry, ExecMode, ExecutableMemoryPolicy,
+    ExecutionPolicy, ExecutionStrategy, GuestIsa, GuestTarget, HostTarget, StrategyAvailability,
+    SupportLevel,
 };
 use std::fmt;
 
@@ -47,9 +48,10 @@ fn guest_compiled(isa: GuestIsa) -> bool {
         || (cfg!(feature = "guest-aarch64") && isa == GuestIsa::AArch64)
 }
 
+#[cfg(any(feature = "interp", feature = "jit-cranelift"))]
 fn supports_raw_profile(target: &GuestTarget) -> bool {
     guest_compiled(target.isa())
-        && target.os() == GuestOs::None
+        && target.os() == bifrost_core::GuestOs::None
         && target.features().iter().len() == 0
 }
 
@@ -347,26 +349,46 @@ impl RuntimeProfile {
         self.select_execution(guest, mode).map(|_| ())
     }
 
-    /// Resolves Auto to an available backend for either bare scalar guest profile.
+    /// Resolves `mode` to the backend that runs a built-in guest profile, through the same
+    /// policy resolution as [`raw::Engine`]: `mode` is shorthand for
+    /// `ExecutionPolicy::from(mode)`, and `Auto` picks the JIT when it is available.
     pub fn select_execution(
         &self,
         guest: GuestTarget,
         mode: ExecMode,
     ) -> Result<ExecMode, UnsupportedExecutionMode> {
-        if supports_raw_profile(&guest) {
-            match mode {
-                ExecMode::Auto | ExecMode::Jit if self.jit_ready => return Ok(ExecMode::Jit),
-                ExecMode::Auto | ExecMode::Interpreter if cfg!(feature = "interp") => {
-                    return Ok(ExecMode::Interpreter);
-                }
-                _ => {}
-            }
+        let availability = self.strategy_availability(&guest, false);
+        match ExecutionPolicy::from(mode).resolve(&availability) {
+            Ok(plan) if plan.primary == ExecutionStrategy::Jit => Ok(ExecMode::Jit),
+            Ok(plan) if plan.primary == ExecutionStrategy::Interpreter => Ok(ExecMode::Interpreter),
+            _ => Err(UnsupportedExecutionMode {
+                mode,
+                guest,
+                host: self.host,
+            }),
         }
-        Err(UnsupportedExecutionMode {
-            mode,
-            guest,
-            host: self.host,
-        })
+    }
+
+    /// Which strategies can run `guest` with this build on this host. It is
+    /// [`raw::strategy_availability`], and the JIT is also unavailable when the host refused
+    /// executable memory at startup. `frontend` marks guests that a
+    /// [`raw::GuestFrontend`] lifts.
+    pub fn strategy_availability(
+        &self,
+        guest: &GuestTarget,
+        frontend: bool,
+    ) -> StrategyAvailability {
+        #[cfg(any(feature = "interp", feature = "jit-cranelift"))]
+        let mut availability = raw::strategy_availability(guest, frontend);
+        #[cfg(not(any(feature = "interp", feature = "jit-cranelift")))]
+        let mut availability = {
+            let _ = (guest, frontend);
+            StrategyAvailability::default()
+        };
+        if !self.jit_ready && availability.check(ExecutionStrategy::Jit).is_ok() {
+            availability.unavailable(ExecutionStrategy::Jit, "the host refused executable memory");
+        }
+        availability
     }
 }
 
@@ -402,7 +424,7 @@ impl std::error::Error for UnsupportedExecutionMode {}
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bifrost_core::{AbiId, CpuFeature};
+    use bifrost_core::{AbiId, CpuFeature, GuestOs};
 
     #[test]
     fn features_report_interpreter_and_raw_guest_support() {
