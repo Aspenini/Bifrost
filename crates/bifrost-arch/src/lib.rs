@@ -195,11 +195,13 @@ impl Extension {
     }
 }
 
-/// A revision of an architecture family and the extensions it enables by default.
+/// A revision of an architecture family, the extensions it enables by default, and the
+/// option defaults that differ from the descriptor's.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Revision {
     pub name: String,
     pub extensions: Vec<String>,
+    pub options: Vec<(String, OptionValue)>,
 }
 
 impl Revision {
@@ -207,7 +209,16 @@ impl Revision {
         Self {
             name: name.into(),
             extensions: extensions.iter().map(|name| name.to_string()).collect(),
+            options: Vec::new(),
         }
+    }
+
+    /// Overrides an option's default for this revision, such as a behaviour that changed
+    /// between hardware generations.
+    #[must_use]
+    pub fn option(mut self, name: impl Into<String>, value: impl Into<OptionValue>) -> Self {
+        self.options.push((name.into(), value.into()));
+        self
     }
 }
 
@@ -288,6 +299,10 @@ pub enum DescriptorError {
         referenced_by: String,
         name: String,
     },
+    UnknownOption {
+        referenced_by: String,
+        name: String,
+    },
     /// A revision enables an extension that is unavailable or inconsistent at that revision.
     Revision {
         revision: String,
@@ -319,6 +334,10 @@ impl fmt::Display for DescriptorError {
                 formatter,
                 "`{referenced_by}` names unknown revision `{name}`"
             ),
+            Self::UnknownOption {
+                referenced_by,
+                name,
+            } => write!(formatter, "`{referenced_by}` names unknown option `{name}`"),
             Self::Revision { revision, error } => {
                 write!(
                     formatter,
@@ -459,6 +478,21 @@ impl ArchitectureDescriptor {
                     });
                 }
             }
+            for (name, value) in &revision.options {
+                let option = self
+                    .option(name)
+                    .ok_or_else(|| DescriptorError::UnknownOption {
+                        referenced_by: revision.name.clone(),
+                        name: name.clone(),
+                    })?;
+                if option.kind.accept(value).as_ref() != Some(value) {
+                    return Err(DescriptorError::InvalidDefault(name.clone()));
+                }
+            }
+            unique(
+                "revision option",
+                revision.options.iter().map(|(name, _)| name.as_str()),
+            )?;
             let config = CpuConfig::new(self.id).revision(revision.name.clone());
             self.resolve(&config)
                 .map_err(|error| DescriptorError::Revision {
@@ -538,6 +572,9 @@ impl ArchitectureDescriptor {
         let mut options = BTreeMap::new();
         for option in &self.options {
             options.insert(option.name.clone(), option.default.clone());
+        }
+        for (name, value) in &self.revisions[revision].options {
+            options.insert(name.clone(), value.clone());
         }
         for (name, value) in &config.options {
             let option = self

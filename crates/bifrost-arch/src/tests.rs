@@ -6,7 +6,7 @@ fn family() -> ArchitectureDescriptor {
     ArchitectureDescriptor::builder("test.family")
         .revision(Revision::new("r1", &["base"]))
         .revision(Revision::new("r2", &["base", "mul"]))
-        .revision(Revision::new("r3", &["base", "mul", "vector"]))
+        .revision(Revision::new("r3", &["base", "mul", "vector"]).option("shift-source", "vx"))
         .extension(Extension::new("base"))
         .extension(Extension::new("mul").requires("base"))
         .extension(Extension::new("vector").requires("mul").since("r3"))
@@ -49,6 +49,52 @@ fn changes_apply_on_top_of_the_revision_defaults() {
     assert_eq!(cpu.integer_option("cache-lines"), Some(64));
     assert_eq!(cpu.choice_option("shift-source"), Some("vx"));
     assert_eq!(cpu.revision_index(), 2);
+}
+
+#[test]
+fn revisions_override_option_defaults() {
+    let family = family();
+    let r3 = family
+        .resolve(&CpuConfig::new("test.family").revision("r3"))
+        .unwrap();
+    assert_eq!(r3.choice_option("shift-source"), Some("vx"));
+    let r2 = family
+        .resolve(&CpuConfig::new("test.family").revision("r2"))
+        .unwrap();
+    assert_eq!(r2.choice_option("shift-source"), Some("vy"));
+    // The configuration still wins over the revision.
+    let config = CpuConfig::new("test.family")
+        .revision("r3")
+        .set("shift-source", "vy");
+    assert_eq!(
+        family
+            .resolve(&config)
+            .unwrap()
+            .choice_option("shift-source"),
+        Some("vy")
+    );
+    let bad = |revision: Revision| {
+        ArchitectureDescriptor::builder("test.bad")
+            .revision(revision)
+            .option(OptionSpec::bool("flag", false))
+            .endianness(&[Endianness::Big])
+            .address_bits(&[16])
+            .build()
+    };
+    assert!(matches!(
+        bad(Revision::new("a", &[]).option("missing", true)),
+        Err(DescriptorError::UnknownOption { .. })
+    ));
+    assert_eq!(
+        bad(Revision::new("a", &[]).option("flag", 3)),
+        Err(DescriptorError::InvalidDefault("flag".into()))
+    );
+    assert!(matches!(
+        bad(Revision::new("a", &[])
+            .option("flag", true)
+            .option("flag", false)),
+        Err(DescriptorError::Duplicate { .. })
+    ));
 }
 
 #[test]
