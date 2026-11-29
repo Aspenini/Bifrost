@@ -26,6 +26,8 @@ A frontend describes the family's revisions, extensions and quirks with a `bifro
 
 `bifrost-sysops` expresses host services as typed operations that a `HostAdapter` performs: the sandboxed `StdHost`, the deterministic `VirtualHost`, or a `Replay` of a recorded `Journal`. See [ADR 0007](adr/0007-system-operations-and-host-adapters.md).
 
+`bifrost-graphics`, `bifrost-shader` and `bifrost-cache` give machines optional video output, a guest shader IR with a WGSL backend, and artifact caches keyed by everything that determines an artifact. See [ADR 0008](adr/0008-graphics-shaders-and-caching.md).
+
 The process runner and the ABI bridge intercept syscalls, import thunks and native entries between blocks. See [ADR 0003](adr/0003-blocks-helpers-and-service-exits.md).
 
 See [ADR 0001](adr/0001-public-traits.md) for contract decisions, [ADR 0002](adr/0002-cranelift-block-abi.md) for the JIT frame and memory callback, and [IR v1](ir-spec.md) for the current verifier rules.
