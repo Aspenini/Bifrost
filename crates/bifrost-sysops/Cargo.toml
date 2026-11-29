@@ -1,0 +1,15 @@
+[package]
+name = "bifrost-sysops"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[features]
+default = ["std"]
+# The sandboxed adapter for the host operating system.
+std = []
+
+[lints]
+workspace = true

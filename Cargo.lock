@@ -313,6 +313,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "bifrost-sysops"
+version = "0.1.0"
+
+[[package]]
 name = "bifrost-testkit"
 version = "0.1.0"
 dependencies = [
