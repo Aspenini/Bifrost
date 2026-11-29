@@ -1,7 +1,7 @@
 use super::cache::BlockCache;
 use super::{
-    CacheStats, ExecutionError, block_limit, check_isa, helper_error, helpers, lift,
-    report_lift_failure, run_blocks, service_exit, validate,
+    CacheStats, ExecutionError, GuestFrontend, block_limit, check_isa, helper_error, helpers,
+    lift_block, report_lift_failure, run_blocks, service_exit, validate,
 };
 use bifrost_codegen::{CodegenBackend, CodegenOptions};
 use bifrost_codegen_clif::{BlockExit, Compiler, MachineCode, PublishedBlock};
@@ -26,6 +26,7 @@ const DEFAULT_CACHE_CAPACITY: usize = 256;
 /// A Cranelift executor for one caller-owned guest address space.
 pub struct RawJit<'a, M: JitMemoryManager> {
     isa: GuestIsa,
+    frontend: Option<&'a dyn GuestFrontend>,
     compiler: Compiler,
     memory: &'a mut AddressSpace,
     trace: &'a mut dyn TraceSink,
@@ -66,6 +67,7 @@ impl<'a, M: JitMemoryManager> RawJit<'a, M> {
         let cache_owner = memory.id();
         Ok(Self {
             isa,
+            frontend: None,
             compiler: Compiler::new().map_err(ExecutionError::Compile)?,
             memory,
             trace,
@@ -73,6 +75,19 @@ impl<'a, M: JitMemoryManager> RawJit<'a, M> {
             cache: BlockCache::new(DEFAULT_CACHE_CAPACITY),
             cache_owner,
         })
+    }
+
+    /// Compiles the architecture that `frontend` lifts. Blocks the backend cannot lower fail
+    /// with a compile error rather than running another way.
+    pub fn with_frontend(
+        frontend: &'a dyn GuestFrontend,
+        memory: &'a mut AddressSpace,
+        trace: &'a mut dyn TraceSink,
+        manager: M,
+    ) -> Result<Self, ExecutionError> {
+        let mut jit = Self::for_isa(frontend.target().isa(), memory, trace, manager)?;
+        jit.frontend = Some(frontend);
+        Ok(jit)
     }
 
     pub fn memory_mut(&mut self) -> &mut AddressSpace {
@@ -124,6 +139,9 @@ impl<'a, M: JitMemoryManager> RawJit<'a, M> {
                     Err(error @ ExecutionError::Arm64Lift(_)) => {
                         return report_lift_failure(self.trace, thread, error);
                     }
+                    Err(error @ ExecutionError::Frontend(_)) => {
+                        return report_lift_failure(self.trace, thread, error);
+                    }
                     Err(error) => return Err(error),
                 };
                 let span = code.guest_span();
@@ -143,7 +161,8 @@ impl<'a, M: JitMemoryManager> RawJit<'a, M> {
                 }
             }
         };
-        let result = published.run_with_helpers(thread, self.memory, helpers(self.isa));
+        let result =
+            published.run_with_helpers(thread, self.memory, helpers(self.frontend, self.isa));
         let pcs = published.guest_pcs();
         // Record one step for each guest instruction up to and including `last`.
         let mut record = |last: Option<GuestAddress>| {
@@ -182,7 +201,7 @@ impl<'a, M: JitMemoryManager> RawJit<'a, M> {
     }
 
     fn compile(&mut self, pc: GuestAddress, limit: u32) -> Result<MachineCode, ExecutionError> {
-        let function = lift(self.isa, &*self.memory, pc, limit)?;
+        let function = lift_block(self.frontend, self.isa, &*self.memory, pc, limit)?;
         let verified = function.verify().map_err(ExecutionError::Verify)?;
         let block = verified
             .blocks()

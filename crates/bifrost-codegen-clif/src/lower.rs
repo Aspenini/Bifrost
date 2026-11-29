@@ -1,5 +1,5 @@
 use crate::CompileError;
-use bifrost_core::{FaultClass, GuestAddress};
+use bifrost_core::{FaultClass, GuestAddress, RegisterKind, RegisterLayout};
 use bifrost_ir::{
     AddressConstraint, Arm64Reg, Endian, Exit, IntOp, IntPredicate, IrBlock, MemoryAccess,
     MemoryLayout, Op, Register, ShiftCount, ShiftOp, Type, ValueId, X86Reg,
@@ -48,10 +48,14 @@ pub(crate) const MEMORY_ATOMIC_SWAP: u32 = 1 << 25;
 /// Calls the state helper in the low 16 bits with its data and guest PC.
 pub(crate) const STATE_HELPER: u32 = 1 << 26;
 
+/// Custom registers occupy the general frame slots, so only the first 32 can be compiled.
+const CUSTOM_FRAME_REGISTERS: u16 = 32;
+
 pub(crate) fn into_function(
     function: &mut Function,
     isa: &dyn TargetIsa,
     block: &IrBlock,
+    layout: Option<&RegisterLayout>,
 ) -> Result<(), CompileError> {
     function.signature.call_conv = isa.default_call_conv();
     for _ in 0..3 {
@@ -90,6 +94,7 @@ pub(crate) fn into_function(
         values: BTreeMap::new(),
         guards: BTreeMap::new(),
         pc: block.span.start,
+        layout,
     };
     for instruction in &block.instructions {
         lowering.at(block.span.start, instruction.pc);
@@ -118,6 +123,7 @@ struct Lowering<'a> {
     values: BTreeMap<ValueId, Scalar>,
     guards: BTreeMap<ValueId, Value>,
     pc: GuestAddress,
+    layout: Option<&'a RegisterLayout>,
 }
 
 impl Lowering<'_> {
@@ -703,6 +709,18 @@ impl Lowering<'_> {
             Register::Arm64(Arm64Reg::Sp) => Ok((STACK, 64)),
             Register::Arm64(Arm64Reg::TpidrEl0) => Ok((TPIDR, 64)),
             Register::Arm64(Arm64Reg::TpidrroEl0) => Ok((TPIDRRO, 64)),
+            // Integer and address registers up to 64 bits share the general frame slots.
+            Register::Custom(index) if index < CUSTOM_FRAME_REGISTERS => {
+                let spec = self
+                    .layout
+                    .and_then(|layout| layout.get(index))
+                    .filter(|spec| spec.kind != RegisterKind::Vector && spec.bits <= 64)
+                    .ok_or_else(|| self.unsupported("custom register"))?;
+                Ok((
+                    i32::from(index) * 8,
+                    bifrost_ir::custom_register_type(spec).bit_width(),
+                ))
+            }
             _ => Err(self.unsupported("register")),
         }
     }

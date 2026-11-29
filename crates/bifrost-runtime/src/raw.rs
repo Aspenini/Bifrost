@@ -1,16 +1,21 @@
-//! Common embedding API for the bare x86-64 and ARM64 execution profiles.
+//! Common embedding API for the bare x86-64 and ARM64 execution profiles and for custom
+//! architectures supplied as a [`GuestFrontend`](bifrost_ir::GuestFrontend).
 
+#[cfg(any(feature = "guest-x86_64", feature = "guest-aarch64"))]
+use bifrost_core::FaultClass;
 #[cfg(feature = "interp")]
 use bifrost_core::GuestMemory;
 use bifrost_core::{
-    AccessKind, FaultClass, GuestAddress, GuestFault, GuestIsa, GuestMemoryRead, GuestTarget,
-    GuestThread, TraceEvent, TraceSink,
+    AccessKind, ExecutionStrategy, GuestAddress, GuestFault, GuestIsa, GuestMemoryRead,
+    GuestTarget, GuestThread, StrategyAvailability, TraceEvent, TraceSink,
 };
+#[cfg(any(feature = "guest-x86_64", feature = "guest-aarch64"))]
+use bifrost_ir::InstructionLifter;
 #[cfg(feature = "interp")]
 use bifrost_ir::VerifiedIrFunction;
+pub use bifrost_ir::{FrontendError, GuestFrontend};
 use bifrost_ir::{
-    HelperFailure, InstructionLifter, IrFunction, MAX_BLOCK_INSTRUCTIONS, NoHelpers, StateHelpers,
-    VerifyError,
+    HelperFailure, IrFunction, MAX_BLOCK_INSTRUCTIONS, NoHelpers, StateHelpers, VerifyError,
 };
 use std::fmt;
 
@@ -39,6 +44,8 @@ pub enum ExecutionError {
     Lift(bifrost_lifter_x86::LiftError),
     #[cfg(feature = "guest-aarch64")]
     Arm64Lift(bifrost_lifter_arm64::LiftError),
+    /// A [`GuestFrontend`] could not lift the instruction, and the failure is not a guest fault.
+    Frontend(FrontendError),
     #[cfg(feature = "guest-aarch64")]
     UnsupportedArm64Fpcr {
         pc: GuestAddress,
@@ -70,6 +77,7 @@ impl fmt::Display for ExecutionError {
             Self::Lift(error) => error.fmt(f),
             #[cfg(feature = "guest-aarch64")]
             Self::Arm64Lift(error) => error.fmt(f),
+            Self::Frontend(error) => error.fmt(f),
             #[cfg(feature = "guest-aarch64")]
             Self::UnsupportedArm64Fpcr { pc, fpcr } => {
                 write!(
@@ -99,6 +107,7 @@ impl std::error::Error for ExecutionError {
             Self::Lift(error) => Some(error),
             #[cfg(feature = "guest-aarch64")]
             Self::Arm64Lift(error) => Some(error),
+            Self::Frontend(error) => Some(error),
             Self::Verify(error) => Some(error),
             #[cfg(feature = "interp")]
             Self::Interpreter(error) => Some(error),
@@ -130,13 +139,20 @@ fn check_isa(expected: GuestIsa, thread: &GuestThread) -> Result<(), ExecutionEr
     }
 }
 
-/// Lifts at most `limit` guest instructions at `pc`.
+/// Lifts at most `limit` guest instructions at `pc` with the supplied frontend, or with the
+/// built-in frontend for `isa`.
 fn lift(
+    frontend: Option<&dyn GuestFrontend>,
     isa: GuestIsa,
     memory: &dyn GuestMemoryRead,
     pc: GuestAddress,
     limit: u32,
 ) -> Result<IrFunction, ExecutionError> {
+    if let Some(frontend) = frontend {
+        return frontend
+            .lift(memory, pc, limit)
+            .map_err(ExecutionError::Frontend);
+    }
     match isa {
         #[cfg(feature = "guest-x86_64")]
         GuestIsa::X86_64 => bifrost_lifter_x86::X86Lifter
@@ -150,8 +166,67 @@ fn lift(
     }
 }
 
+/// Lifts a block for execution. When any page of the block is writable, the block ends after
+/// its first instruction that writes memory, so a store cannot change an instruction that the
+/// block has already lifted. The next block entry then checks the page generations again.
+fn lift_block(
+    frontend: Option<&dyn GuestFrontend>,
+    isa: GuestIsa,
+    memory: &dyn GuestMemoryRead,
+    pc: GuestAddress,
+    limit: u32,
+) -> Result<IrFunction, ExecutionError> {
+    let function = lift(frontend, isa, memory, pc, limit)?;
+    let Some(block) = function.blocks.first() else {
+        return Ok(function);
+    };
+    let mut writable = false;
+    let end = block.span.start.0.saturating_add(u64::from(block.span.len));
+    let mut address = block.span.start.0;
+    while address < end && !writable {
+        let Some(page) = memory.code_page(GuestAddress(address)) else {
+            break;
+        };
+        writable = page.writable;
+        address = page.start.0.saturating_add(page.len.max(1));
+    }
+    if !writable {
+        return Ok(function);
+    }
+    let Some(write_pc) = block
+        .instructions
+        .iter()
+        .find(|instruction| writes_memory(&instruction.op))
+        .map(|instruction| instruction.pc)
+    else {
+        return Ok(function);
+    };
+    let pcs: Vec<_> = block.instruction_pcs().collect();
+    match pcs.iter().position(|&pc| pc == write_pc) {
+        Some(index) if index + 1 < pcs.len() => lift(frontend, isa, memory, pc, index as u32 + 1),
+        _ => Ok(function),
+    }
+}
+
+fn writes_memory(op: &bifrost_ir::Op) -> bool {
+    use bifrost_ir::Op;
+    matches!(
+        op,
+        Op::Store { .. }
+            | Op::StorePair64 { .. }
+            | Op::StorePair128 { .. }
+            | Op::CompareExchange { .. }
+            | Op::AtomicSwap { .. }
+            | Op::AtomicAdd { .. }
+            | Op::AtomicBitUpdate { .. }
+    )
+}
+
 /// The helpers that the selected frontend emits.
-fn helpers(isa: GuestIsa) -> &'static dyn StateHelpers {
+fn helpers(frontend: Option<&dyn GuestFrontend>, isa: GuestIsa) -> &dyn StateHelpers {
+    if let Some(frontend) = frontend {
+        return frontend.helpers();
+    }
     match isa {
         #[cfg(feature = "guest-aarch64")]
         GuestIsa::AArch64 => &bifrost_lifter_arm64::Arm64Helpers,
@@ -236,6 +311,10 @@ fn report_lift_failure(
                 _ => None,
             }
         }
+        ExecutionError::Frontend(FrontendError::Fetch(source)) => {
+            source.guest_fault(pc, thread.id, AccessKind::Execute)
+        }
+        ExecutionError::Frontend(FrontendError::Fault { class, access }) => fault(*class, *access),
         #[cfg(feature = "guest-aarch64")]
         ExecutionError::Arm64Lift(bifrost_lifter_arm64::LiftError::Decode(error)) => {
             use bifrost_decoder_arm64::DecodeError;
@@ -282,6 +361,56 @@ fn run_blocks(
     Ok(ExitReason::BudgetExhausted)
 }
 
+/// Which execution strategies this build can use for `target` on the current host. A
+/// `frontend` marks targets that run through [`GuestFrontend`] rather than a built-in one.
+pub fn strategy_availability(target: &GuestTarget, frontend: bool) -> StrategyAvailability {
+    let built_in = crate::supports_raw_profile(target);
+    let mut availability = StrategyAvailability::default();
+    if cfg!(feature = "interp") && (built_in || frontend) {
+        availability.available(ExecutionStrategy::Interpreter);
+    } else if cfg!(feature = "interp") {
+        availability.unavailable(
+            ExecutionStrategy::Interpreter,
+            "the target needs a guest frontend",
+        );
+    } else {
+        availability.unavailable(
+            ExecutionStrategy::Interpreter,
+            "built without the interp feature",
+        );
+    }
+    let jit_host = cfg!(all(
+        feature = "jit-cranelift",
+        any(target_arch = "x86_64", target_arch = "aarch64"),
+        any(target_os = "linux", target_os = "windows")
+    ));
+    if !cfg!(feature = "jit-cranelift") {
+        availability.unavailable(
+            ExecutionStrategy::Jit,
+            "built without the jit-cranelift feature",
+        );
+    } else if !jit_host {
+        availability.unavailable(
+            ExecutionStrategy::Jit,
+            "no executable-memory adapter for this host",
+        );
+    } else if built_in || frontend {
+        availability.available(ExecutionStrategy::Jit);
+    } else {
+        availability.unavailable(ExecutionStrategy::Jit, "the target needs a guest frontend");
+    }
+    availability
+        .unavailable(
+            ExecutionStrategy::Aot,
+            "no ahead-of-time backend is implemented",
+        )
+        .unavailable(
+            ExecutionStrategy::Native,
+            "native execution is not implemented",
+        );
+    availability
+}
+
 /// The block instruction limit for a remaining budget of `limit` instructions.
 fn block_limit(limit: u64) -> u32 {
     limit.clamp(1, u64::from(MAX_BLOCK_INSTRUCTIONS)) as u32
@@ -297,6 +426,7 @@ const DEFAULT_INTERPRETER_CACHE_CAPACITY: usize = 1024;
 #[cfg(feature = "interp")]
 pub struct RawInterpreter<'a> {
     isa: GuestIsa,
+    frontend: Option<&'a dyn GuestFrontend>,
     memory: &'a mut dyn GuestMemory,
     trace: &'a mut dyn TraceSink,
     cache: cache::BlockCache<VerifiedIrFunction>,
@@ -332,6 +462,23 @@ impl<'a> RawInterpreter<'a> {
     ) -> Self {
         Self {
             isa,
+            frontend: None,
+            memory,
+            trace,
+            cache: cache::BlockCache::new(DEFAULT_INTERPRETER_CACHE_CAPACITY),
+        }
+    }
+
+    /// Interprets the architecture that `frontend` lifts. The frontend's target selects the
+    /// guest state the thread must hold.
+    pub fn with_frontend(
+        frontend: &'a dyn GuestFrontend,
+        memory: &'a mut dyn GuestMemory,
+        trace: &'a mut dyn TraceSink,
+    ) -> Self {
+        Self {
+            isa: frontend.target().isa(),
+            frontend: Some(frontend),
             memory,
             trace,
             cache: cache::BlockCache::new(DEFAULT_INTERPRETER_CACHE_CAPACITY),
@@ -373,10 +520,11 @@ impl<'a> RawInterpreter<'a> {
         let function = match self.cache.find(&*self.memory, pc, lift_limit, true) {
             Some(slot) => self.cache.value(slot),
             None => {
-                let function = match lift(self.isa, &*self.memory, pc, lift_limit) {
-                    Ok(function) => function,
-                    Err(error) => return report_lift_failure(self.trace, thread, error),
-                };
+                let function =
+                    match lift_block(self.frontend, self.isa, &*self.memory, pc, lift_limit) {
+                        Ok(function) => function,
+                        Err(error) => return report_lift_failure(self.trace, thread, error),
+                    };
                 let block = &function.blocks[0];
                 let (span, count) = (block.span, block.instruction_count());
                 let verified = function.verify().map_err(ExecutionError::Verify)?;
@@ -392,8 +540,9 @@ impl<'a> RawInterpreter<'a> {
                 }
             }
         };
-        let mut interpreter = Interpreter::with_helpers(function, &[], helpers(self.isa))
-            .map_err(ExecutionError::Interpreter)?;
+        let mut interpreter =
+            Interpreter::with_helpers(function, &[], helpers(self.frontend, self.isa))
+                .map_err(ExecutionError::Interpreter)?;
         let mut executed = 0;
         loop {
             let outcome = interpreter

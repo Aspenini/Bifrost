@@ -1,12 +1,16 @@
 //! Versioned scalar and vector register snapshots for the modeled CPU state.
 
-use super::{Arm64State, CpuState, GuestAddress, X86State};
+use super::{
+    ArchitectureId, Arm64State, CpuState, CustomState, GuestAddress, RegisterLayout, X86State,
+};
 use std::fmt;
 
 const MAGIC: &[u8; 4] = b"BFRS";
 const HEADER: usize = 8;
 const ORIGINAL_VERSION: u8 = 1;
 const ARM64_VERSION: u8 = 2;
+const CUSTOM_VERSION: u8 = 3;
+const CUSTOM_ISA: u8 = 3;
 const X86_BYTES: usize = 16 * 8 + 4 * 8 + 16 * 16 + 4;
 const ARM64_BYTES: usize = 31 * 8 + 2 * 8 + 4 + 8 + 32 * 16 + 2 * 4;
 
@@ -16,7 +20,12 @@ pub enum SnapshotError {
     Header,
     Version(u8),
     Isa(u8),
-    Length { expected: usize, actual: usize },
+    Length {
+        expected: usize,
+        actual: usize,
+    },
+    /// A custom snapshot names another architecture or register count.
+    Architecture,
 }
 
 impl fmt::Display for SnapshotError {
@@ -25,6 +34,9 @@ impl fmt::Display for SnapshotError {
             Self::Header => f.write_str("invalid CPU snapshot header"),
             Self::Version(version) => write!(f, "unsupported CPU snapshot version {version}"),
             Self::Isa(isa) => write!(f, "unknown CPU snapshot ISA {isa}"),
+            Self::Architecture => {
+                f.write_str("CPU snapshot belongs to a different custom architecture")
+            }
             Self::Length { expected, actual } => {
                 write!(
                     f,
@@ -43,6 +55,11 @@ impl CpuState {
         let (version, isa, size) = match self {
             Self::X86_64(_) => (ORIGINAL_VERSION, 1, X86_BYTES),
             Self::AArch64(_) => (ARM64_VERSION, 2, ARM64_BYTES + 8),
+            Self::Custom(state) => (
+                CUSTOM_VERSION,
+                CUSTOM_ISA,
+                custom_bytes(state.architecture(), state.registers().len()),
+            ),
         };
         let mut bytes = Vec::with_capacity(HEADER + size);
         bytes.extend_from_slice(MAGIC);
@@ -67,8 +84,70 @@ impl CpuState {
                 bytes.extend(state.fpsr.to_le_bytes());
                 bytes.extend(state.tpidrro_el0.0.to_le_bytes());
             }
+            Self::Custom(state) => {
+                let name = state.architecture().name().as_bytes();
+                bytes.extend((name.len() as u16).to_le_bytes());
+                bytes.extend(name);
+                bytes.extend((state.registers().len() as u16).to_le_bytes());
+                bytes.extend(state.pc.0.to_le_bytes());
+                bytes.extend(
+                    state
+                        .registers()
+                        .iter()
+                        .flat_map(|value| value.to_le_bytes()),
+                );
+            }
         }
         bytes
+    }
+
+    /// Restores a custom-architecture snapshot. The caller supplies the layout, which the
+    /// snapshot identifies by architecture name and register count.
+    pub fn decode_custom_snapshot(
+        bytes: &[u8],
+        architecture: ArchitectureId,
+        layout: &RegisterLayout,
+    ) -> Result<Self, SnapshotError> {
+        let Some((header, payload)) = bytes.split_at_checked(HEADER) else {
+            return Err(SnapshotError::Header);
+        };
+        if &header[..4] != MAGIC || header[6..] != [0, 0] {
+            return Err(SnapshotError::Header);
+        }
+        if header[5] != CUSTOM_ISA {
+            return Err(SnapshotError::Isa(header[5]));
+        }
+        if header[4] != CUSTOM_VERSION {
+            return Err(SnapshotError::Version(header[4]));
+        }
+        let count = layout.registers().len();
+        let expected = HEADER + custom_bytes(architecture, count);
+        if bytes.len() != expected {
+            return Err(SnapshotError::Length {
+                expected,
+                actual: bytes.len(),
+            });
+        }
+        let name = architecture.name().as_bytes();
+        let mut read = RegisterBytes(payload);
+        let name_len = u16::from_le_bytes(read.take()) as usize;
+        if name_len != name.len() || read.bytes(name_len) != name {
+            return Err(SnapshotError::Architecture);
+        }
+        if usize::from(u16::from_le_bytes(read.take())) != count {
+            return Err(SnapshotError::Architecture);
+        }
+        let mut state = CustomState::new(architecture, layout.clone());
+        state.pc = GuestAddress(read.u64());
+        for index in 0..count {
+            // Bits wider than the register cannot come from an encoded state.
+            let bits = read.u128();
+            state.set(index as u16, bits);
+            if state.get(index as u16) != Some(bits) {
+                return Err(SnapshotError::Architecture);
+            }
+        }
+        Ok(Self::Custom(Box::new(state)))
     }
 
     /// Checks the format and restores register bits. Guest memory and thread state are separate.
@@ -81,6 +160,10 @@ impl CpuState {
         }
         let version = header[4];
         let isa = header[5];
+        if isa == CUSTOM_ISA {
+            // Custom snapshots need their register layout.
+            return Err(SnapshotError::Architecture);
+        }
         if version != ORIGINAL_VERSION && !(version == ARM64_VERSION && isa == 2) {
             return Err(SnapshotError::Version(header[4]));
         }
@@ -127,6 +210,10 @@ impl CpuState {
     }
 }
 
+fn custom_bytes(architecture: ArchitectureId, registers: usize) -> usize {
+    2 + architecture.name().len() + 2 + 8 + 16 * registers
+}
+
 struct RegisterBytes<'a>(&'a [u8]);
 
 impl RegisterBytes<'_> {
@@ -135,6 +222,12 @@ impl RegisterBytes<'_> {
         let (data, remaining) = self.0.split_at(N);
         self.0 = remaining;
         data.try_into().expect("register width")
+    }
+
+    fn bytes(&mut self, len: usize) -> &[u8] {
+        let (data, remaining) = self.0.split_at(len);
+        self.0 = remaining;
+        data
     }
 
     fn u32(&mut self) -> u32 {
@@ -181,6 +274,49 @@ mod tests {
                 assert!(CpuState::decode_snapshot(&bytes[..prefix]).is_err());
             }
         }
+    }
+
+    #[test]
+    fn custom_snapshots_need_the_matching_architecture_and_layout() {
+        use crate::RegisterSpec;
+
+        let layout = RegisterLayout::new(
+            vec![
+                RegisterSpec::integer("a", 8),
+                RegisterSpec::integer("i", 16),
+            ],
+            None,
+        )
+        .unwrap();
+        let architecture = ArchitectureId("test.custom");
+        let mut state = CustomState::new(architecture, layout.clone());
+        state.pc = GuestAddress(0x200);
+        state.set(0, 0x1ab);
+        state.set(1, 0xfeed);
+        let state = CpuState::Custom(Box::new(state));
+        let bytes = state.encode_snapshot();
+        assert_eq!(
+            CpuState::decode_custom_snapshot(&bytes, architecture, &layout),
+            Ok(state.clone())
+        );
+        assert_eq!(
+            CpuState::decode_snapshot(&bytes),
+            Err(SnapshotError::Architecture)
+        );
+        assert_eq!(
+            CpuState::decode_custom_snapshot(&bytes, ArchitectureId("test.cust0m"), &layout),
+            Err(SnapshotError::Architecture)
+        );
+        for prefix in 0..bytes.len() {
+            assert!(
+                CpuState::decode_custom_snapshot(&bytes[..prefix], architecture, &layout).is_err()
+            );
+        }
+        // Register 0 holds 0xab because only eight bits fit.
+        let CpuState::Custom(custom) = &state else {
+            unreachable!()
+        };
+        assert_eq!(custom.get(0), Some(0xab));
     }
 
     #[test]

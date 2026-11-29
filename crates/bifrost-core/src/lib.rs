@@ -2,10 +2,12 @@
 
 mod capability;
 mod cpu;
+mod execution;
 mod platform_api;
 
 pub use capability::*;
 pub use cpu::*;
+pub use execution::*;
 pub use platform_api::*;
 
 /// User-visible registers of the AArch64 generic timer.
@@ -21,6 +23,20 @@ pub enum Arm64CounterRegister {
 pub enum GuestIsa {
     X86_64,
     AArch64,
+    /// An architecture whose frontend and register layout come from outside the built-in set.
+    /// See [`RegisterLayout`] and [`CustomState`].
+    Custom(ArchitectureId),
+}
+
+/// Names an architecture defined by a frontend crate. Identifiers are compared by value, so
+/// independent crates must choose distinct names, for example by prefixing a crate name.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct ArchitectureId(pub &'static str);
+
+impl ArchitectureId {
+    pub const fn name(self) -> &'static str {
+        self.0
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]

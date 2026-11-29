@@ -132,6 +132,16 @@ impl Value {
                 Arm64Reg::Fpcr => (Type::I32, u128::from(state.fpcr)),
                 Arm64Reg::Fpsr => (Type::I32, u128::from(state.fpsr)),
             },
+            (CpuState::Custom(state), Register::Custom(index)) => {
+                let spec = state
+                    .layout()
+                    .get(index)
+                    .expect("verified register in the custom layout");
+                let bits = state
+                    .get(index)
+                    .expect("verified register in the custom layout");
+                (bifrost_ir::custom_register_type(spec), bits)
+            }
             _ => unreachable!("verified register for the running ISA"),
         };
         Self::new(ty, bits)
@@ -158,6 +168,11 @@ impl Value {
                 Arm64Reg::Fpcr => state.fpcr = bits as u32,
                 Arm64Reg::Fpsr => state.fpsr = bits as u32,
             },
+            (CpuState::Custom(state), Register::Custom(index)) => {
+                // The state keeps only the register's declared width.
+                let stored = state.set(index, bits);
+                debug_assert!(stored, "verified register in the custom layout");
+            }
             _ => unreachable!("verified register for the running ISA"),
         }
     }

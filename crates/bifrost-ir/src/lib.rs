@@ -1,14 +1,19 @@
 //! Bifröst IR v1, a typed, block-local SSA representation of guest effects.
 
 mod block;
+mod build;
+mod frontend;
 mod helper;
 mod remap;
 mod verify;
 
 use bifrost_core::{
     CpuFeature, CpuFeatureSet, FaultClass, GuestAddress, GuestIsa, GuestMemoryRead, GuestTarget,
+    RegisterKind, RegisterSpec,
 };
 pub use block::{BlockBuildError, BlockBuilder};
+pub use build::{InstructionBuilder, lift_straight_line};
+pub use frontend::{FrontendError, GuestFrontend};
 pub use helper::{HelperFailure, HelperId, NoHelpers, StateHelpers};
 use std::fmt;
 pub use verify::{VerifiedIrBlock, VerifiedIrFunction, VerifyError, VerifyErrorKind};
@@ -97,6 +102,22 @@ impl Type {
     }
 }
 
+/// The IR type of a custom register: the smallest integer type that holds an integer register's
+/// width, a guest address, or a vector.
+pub const fn custom_register_type(spec: &RegisterSpec) -> Type {
+    match (spec.kind, spec.bits) {
+        (RegisterKind::Integer, 1) => Type::I1,
+        (RegisterKind::Integer, 2..=8) => Type::I8,
+        (RegisterKind::Integer, 9..=16) => Type::I16,
+        (RegisterKind::Integer, 17..=32) => Type::I32,
+        (RegisterKind::Integer, 33..=64) => Type::I64,
+        (RegisterKind::Integer, _) => Type::I128,
+        (RegisterKind::Address, _) => Type::GuestAddress,
+        (RegisterKind::Vector, 64) => Type::V64,
+        (RegisterKind::Vector, _) => Type::V128,
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct BlockId(pub u32);
 
@@ -141,9 +162,20 @@ pub enum Arm64Reg {
 pub enum Register {
     X86(X86Reg),
     Arm64(Arm64Reg),
+    /// Entry `i` of a custom architecture's [`bifrost_core::RegisterLayout`].
+    Custom(u16),
 }
 
 impl Register {
+    /// The IR type of the register in `target`. A custom integer register uses the smallest
+    /// integer type that holds its width, and writes keep only the declared bits.
+    pub fn ty_for_target(self, target: &GuestTarget) -> Option<Type> {
+        if let Self::Custom(index) = self {
+            return Some(custom_register_type(target.register_layout()?.get(index)?));
+        }
+        self.ty_for(target.isa())
+    }
+
     fn ty_for(self, isa: GuestIsa) -> Option<Type> {
         match (isa, self) {
             (GuestIsa::X86_64, Self::X86(X86Reg::Gpr(i))) if i < 16 => Some(Type::I64),

@@ -298,7 +298,7 @@ impl Values {
     ) -> Result<(), VerifyErrorKind> {
         let register_type = |register: Register| {
             register
-                .ty_for(target.isa())
+                .ty_for_target(target)
                 .ok_or(VerifyErrorKind::InvalidRegister(register))
         };
         let (out, ty) = match op {

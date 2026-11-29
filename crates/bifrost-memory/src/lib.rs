@@ -15,13 +15,18 @@ const fn permits(protection: Protection, access: AccessKind) -> bool {
     matches!(
         (protection, access),
         (
-            Protection::Read | Protection::ReadWrite | Protection::ReadExecute,
+            Protection::Read
+                | Protection::ReadWrite
+                | Protection::ReadExecute
+                | Protection::ReadWriteExecute,
             AccessKind::Read
-        ) | (Protection::Write | Protection::ReadWrite, AccessKind::Write)
-            | (
-                Protection::Execute | Protection::ReadExecute,
-                AccessKind::Execute
-            )
+        ) | (
+            Protection::Write | Protection::ReadWrite | Protection::ReadWriteExecute,
+            AccessKind::Write
+        ) | (
+            Protection::Execute | Protection::ReadExecute | Protection::ReadWriteExecute,
+            AccessKind::Execute
+        )
     )
 }
 
@@ -627,10 +632,12 @@ impl GuestMemoryRead for AddressSpace {
 
     fn code_page(&self, address: GuestAddress) -> Option<CodePage> {
         let start = self.page_base(address.0);
+        let page = self.pages.get(&start)?;
         Some(CodePage {
             start: GuestAddress(start),
             len: self.page_size as u64,
-            generation: self.generation_at(GuestAddress(start))?,
+            generation: page.generation,
+            writable: permits(page.protection, AccessKind::Write),
         })
     }
 }

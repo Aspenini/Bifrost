@@ -72,6 +72,18 @@ impl Frame {
                 self.general[..16].copy_from_slice(&state.gpr);
                 self.flags = state.rflags;
             }
+            CpuState::Custom(state) => {
+                // Compiled blocks address only frame-sized registers in the first slots.
+                for (slot, (spec, &bits)) in self
+                    .general
+                    .iter_mut()
+                    .zip(state.layout().registers().iter().zip(state.registers()))
+                {
+                    if spec.bits <= 64 {
+                        *slot = bits as u64;
+                    }
+                }
+            }
             CpuState::AArch64(state) => {
                 self.general[..31].copy_from_slice(&state.x);
                 self.general[31] = state.sp.0;
@@ -93,6 +105,18 @@ impl Frame {
             CpuState::X86_64(state) => {
                 state.gpr.copy_from_slice(&self.general[..16]);
                 state.rflags = self.flags;
+            }
+            CpuState::Custom(state) => {
+                let count = state.registers().len().min(self.general.len());
+                for index in 0..count as u16 {
+                    let fits = state.layout().get(index).is_some_and(|spec| {
+                        spec.bits <= 64 && spec.kind != bifrost_core::RegisterKind::Vector
+                    });
+                    if fits {
+                        // The state keeps the declared width of each register.
+                        state.set(index, u128::from(self.general[usize::from(index)]));
+                    }
+                }
             }
             CpuState::AArch64(state) => {
                 state.x.copy_from_slice(&self.general[..31]);

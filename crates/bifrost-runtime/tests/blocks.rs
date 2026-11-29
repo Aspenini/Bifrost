@@ -1,6 +1,9 @@
 //! Multi-instruction blocks keep per-instruction budgets, faults, traces and helper results.
 
-#![cfg(feature = "interp")]
+#![cfg(all(
+    feature = "interp",
+    any(feature = "guest-x86_64", feature = "guest-aarch64")
+))]
 
 use bifrost_runtime::{
     core::{

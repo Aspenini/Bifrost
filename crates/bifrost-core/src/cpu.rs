@@ -1,6 +1,7 @@
-use crate::{AbiId, GuestAddress, GuestFault, GuestIsa, GuestOs, GuestThreadId};
+use crate::{AbiId, ArchitectureId, GuestAddress, GuestFault, GuestIsa, GuestOs, GuestThreadId};
 use std::collections::BTreeSet;
 use std::fmt;
+use std::sync::Arc;
 
 mod snapshot;
 pub use snapshot::SnapshotError;
@@ -49,6 +50,7 @@ pub struct GuestTarget {
     os: GuestOs,
     abi: AbiId,
     features: CpuFeatureSet,
+    registers: Option<RegisterLayout>,
 }
 
 impl GuestTarget {
@@ -58,6 +60,9 @@ impl GuestTarget {
         abi: AbiId,
         features: CpuFeatureSet,
     ) -> Result<Self, TargetError> {
+        if let GuestIsa::Custom(architecture) = isa {
+            return Err(TargetError::MissingRegisterLayout(architecture));
+        }
         if !abi.matches(isa, os) {
             return Err(TargetError::AbiMismatch { isa, os, abi });
         }
@@ -77,7 +82,25 @@ impl GuestTarget {
             os,
             abi,
             features,
+            registers: None,
         })
+    }
+
+    /// A bare target for a custom architecture. Its frontend defines the register layout that
+    /// IR register accesses and [`CustomState`] use.
+    pub fn custom(architecture: ArchitectureId, registers: RegisterLayout) -> Self {
+        Self {
+            isa: GuestIsa::Custom(architecture),
+            os: GuestOs::None,
+            abi: AbiId::Bare,
+            features: CpuFeatureSet::default(),
+            registers: Some(registers),
+        }
+    }
+
+    /// The register layout of a custom architecture. Built-in architectures have none.
+    pub const fn register_layout(&self) -> Option<&RegisterLayout> {
+        self.registers.as_ref()
     }
 
     pub const fn isa(&self) -> GuestIsa {
@@ -110,6 +133,8 @@ pub enum TargetError {
         feature: CpuFeature,
         required: CpuFeature,
     },
+    /// Custom architectures are created with [`GuestTarget::custom`].
+    MissingRegisterLayout(ArchitectureId),
 }
 
 impl fmt::Display for TargetError {
@@ -123,6 +148,13 @@ impl fmt::Display for TargetError {
             }
             Self::MissingPrerequisite { feature, required } => {
                 write!(f, "{feature:?} requires {required:?}")
+            }
+            Self::MissingRegisterLayout(architecture) => {
+                write!(
+                    f,
+                    "custom architecture {} needs a register layout",
+                    architecture.0
+                )
             }
         }
     }
@@ -170,11 +202,181 @@ pub struct Arm64State {
     pub fpsr: u32,
 }
 
+/// How IR and backends treat a custom register's bits.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum RegisterKind {
+    /// An integer of 1 to 64 bits, or 128 bits.
+    Integer,
+    /// A 64-bit guest address.
+    Address,
+    /// A 64-bit or 128-bit vector.
+    Vector,
+}
+
+/// One architectural register of a custom architecture.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct RegisterSpec {
+    pub name: &'static str,
+    pub bits: u16,
+    pub kind: RegisterKind,
+}
+
+impl RegisterSpec {
+    pub const fn integer(name: &'static str, bits: u16) -> Self {
+        Self {
+            name,
+            bits,
+            kind: RegisterKind::Integer,
+        }
+    }
+}
+
+/// The ordered register file of a custom architecture. IR register `Custom(i)` and
+/// [`CustomState`] register `i` refer to entry `i`.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub struct RegisterLayout {
+    registers: Arc<[RegisterSpec]>,
+    stack_pointer: Option<u16>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum LayoutError {
+    Empty,
+    TooManyRegisters,
+    /// The register's kind does not allow its width.
+    Width(&'static str),
+    DuplicateName(&'static str),
+    /// The stack pointer index is outside the layout or names a vector register.
+    StackPointer(u16),
+}
+
+impl fmt::Display for LayoutError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Empty => f.write_str("a register layout needs at least one register"),
+            Self::TooManyRegisters => f.write_str("a register layout has at most 65535 registers"),
+            Self::Width(name) => write!(f, "register {name} has an unsupported width"),
+            Self::DuplicateName(name) => write!(f, "register {name} appears twice"),
+            Self::StackPointer(index) => write!(f, "register {index} cannot be the stack pointer"),
+        }
+    }
+}
+
+impl std::error::Error for LayoutError {}
+
+impl RegisterLayout {
+    pub fn new(
+        registers: Vec<RegisterSpec>,
+        stack_pointer: Option<u16>,
+    ) -> Result<Self, LayoutError> {
+        if registers.is_empty() {
+            return Err(LayoutError::Empty);
+        }
+        if registers.len() > usize::from(u16::MAX) {
+            return Err(LayoutError::TooManyRegisters);
+        }
+        let mut names = BTreeSet::new();
+        for register in &registers {
+            let valid = match register.kind {
+                RegisterKind::Integer => matches!(register.bits, 1..=64 | 128),
+                RegisterKind::Address => register.bits == 64,
+                RegisterKind::Vector => matches!(register.bits, 64 | 128),
+            };
+            if !valid {
+                return Err(LayoutError::Width(register.name));
+            }
+            if !names.insert(register.name) {
+                return Err(LayoutError::DuplicateName(register.name));
+            }
+        }
+        if let Some(index) = stack_pointer
+            && registers
+                .get(usize::from(index))
+                .is_none_or(|register| register.kind == RegisterKind::Vector)
+        {
+            return Err(LayoutError::StackPointer(index));
+        }
+        Ok(Self {
+            registers: registers.into(),
+            stack_pointer,
+        })
+    }
+
+    pub fn registers(&self) -> &[RegisterSpec] {
+        &self.registers
+    }
+
+    pub fn get(&self, index: u16) -> Option<&RegisterSpec> {
+        self.registers.get(usize::from(index))
+    }
+
+    pub fn index_of(&self, name: &str) -> Option<u16> {
+        self.registers
+            .iter()
+            .position(|register| register.name == name)
+            .map(|index| index as u16)
+    }
+
+    pub const fn stack_pointer(&self) -> Option<u16> {
+        self.stack_pointer
+    }
+}
+
+/// Register state for a custom architecture. Values are kept at their declared widths.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CustomState {
+    architecture: ArchitectureId,
+    layout: RegisterLayout,
+    pub pc: GuestAddress,
+    registers: Vec<u128>,
+}
+
+impl CustomState {
+    pub fn new(architecture: ArchitectureId, layout: RegisterLayout) -> Self {
+        let registers = vec![0; layout.registers().len()];
+        Self {
+            architecture,
+            layout,
+            pc: GuestAddress(0),
+            registers,
+        }
+    }
+
+    pub const fn architecture(&self) -> ArchitectureId {
+        self.architecture
+    }
+
+    pub const fn layout(&self) -> &RegisterLayout {
+        &self.layout
+    }
+
+    /// The register's bits, or `None` outside the layout.
+    pub fn get(&self, index: u16) -> Option<u128> {
+        self.registers.get(usize::from(index)).copied()
+    }
+
+    /// Stores the low bits that fit the register. Returns `false` outside the layout.
+    pub fn set(&mut self, index: u16, bits: u128) -> bool {
+        let Some(spec) = self.layout.get(index) else {
+            return false;
+        };
+        let mask = u128::MAX >> (128 - u32::from(spec.bits));
+        self.registers[usize::from(index)] = bits & mask;
+        true
+    }
+
+    pub fn registers(&self) -> &[u128] {
+        &self.registers
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum CpuState {
     X86_64(Box<X86State>),
     AArch64(Box<Arm64State>),
+    Custom(Box<CustomState>),
 }
 
 impl CpuState {
@@ -182,6 +384,7 @@ impl CpuState {
         match self {
             Self::X86_64(_) => GuestIsa::X86_64,
             Self::AArch64(_) => GuestIsa::AArch64,
+            Self::Custom(state) => GuestIsa::Custom(state.architecture),
         }
     }
 
@@ -189,6 +392,7 @@ impl CpuState {
         match self {
             Self::X86_64(state) => state.rip,
             Self::AArch64(state) => state.pc,
+            Self::Custom(state) => state.pc,
         }
     }
 
@@ -196,13 +400,22 @@ impl CpuState {
         match self {
             Self::X86_64(state) => state.rip = pc,
             Self::AArch64(state) => state.pc = pc,
+            Self::Custom(state) => state.pc = pc,
         }
     }
 
-    pub const fn sp(&self) -> GuestAddress {
+    /// The stack pointer, or zero for a custom architecture without one.
+    pub fn sp(&self) -> GuestAddress {
         match self {
             Self::X86_64(state) => GuestAddress(state.gpr[4]),
             Self::AArch64(state) => state.sp,
+            Self::Custom(state) => GuestAddress(
+                state
+                    .layout
+                    .stack_pointer()
+                    .and_then(|index| state.get(index))
+                    .unwrap_or(0) as u64,
+            ),
         }
     }
 }

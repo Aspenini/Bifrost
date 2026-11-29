@@ -24,7 +24,7 @@ The raw executors lifted, verified and dispatched one guest instruction at a tim
 
 ## Consequences
 
-Guest pages cannot be writable and executable at the same time, and protection changes happen between blocks. So a block cannot overwrite its own later instructions. A future writable and executable mapping would need a check after stores in the block.
+Protection changes happen between blocks. [ADR 0004](0004-custom-architectures-and-execution-policy.md) adds writable and executable pages and ends a block after its first store when any of its pages is writable, so a block still cannot overwrite its own later instructions.
 
 Floating-point instructions now run inside compiled blocks, but they pay for frame synchronization and decode the instruction word again on every call. Native lowering of the common operations remains future work.
 

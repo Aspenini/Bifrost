@@ -14,6 +14,10 @@ Consumers can select the core state, IR, memory, codegen, scheduling, or host tr
 
 Instructions that IR does not express directly take one of two forms. An `Op::Helper` runs frontend code on the thread's registers inside the block, as the ARM64 floating-point and CRC32 instructions do through `Arm64Helpers`. An `Exit::Service` ends the block before an instruction that the embedder handles, such as an ARM64 supervisor call, counter read or pointer-authentication request.
 
+## Custom architectures
+
+A crate outside Bifröst adds an architecture by implementing `bifrost_ir::GuestFrontend`. It declares a `RegisterLayout` through `GuestTarget::custom`, lifts instructions with `InstructionBuilder` and `lift_straight_line`, and its threads hold `CpuState::Custom`. `RawInterpreter::with_frontend` and `RawJit::with_frontend` run it with the same block cache, budgets, faults and service exits as the built-in guests. `ExecutionPolicy` and `raw::strategy_availability` select a backend explicitly and reject unavailable ones. See [ADR 0004](adr/0004-custom-architectures-and-execution-policy.md).
+
 The process runner and the ABI bridge intercept syscalls, import thunks and native entries between blocks. See [ADR 0003](adr/0003-blocks-helpers-and-service-exits.md).
 
 See [ADR 0001](adr/0001-public-traits.md) for contract decisions, [ADR 0002](adr/0002-cranelift-block-abi.md) for the JIT frame and memory callback, and [IR v1](ir-spec.md) for the current verifier rules.

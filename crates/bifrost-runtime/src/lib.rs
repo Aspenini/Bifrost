@@ -31,10 +31,9 @@ fn bridge_host_available() -> bool {
     }
 }
 
-#[cfg(all(
-    any(feature = "guest-x86_64", feature = "guest-aarch64"),
-    any(feature = "interp", feature = "jit-cranelift")
-))]
+/// Raw execution needs a backend. Built-in guests are optional, because a [`raw::GuestFrontend`]
+/// can supply the architecture.
+#[cfg(any(feature = "interp", feature = "jit-cranelift"))]
 pub mod raw;
 
 #[cfg(all(

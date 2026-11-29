@@ -109,7 +109,7 @@ impl Image<'_> {
             ranges.push((start_page, end_page, segment));
             if matches!(
                 segment.protection,
-                Protection::Execute | Protection::ReadExecute
+                Protection::Execute | Protection::ReadExecute | Protection::ReadWriteExecute
             ) && (addr..addr + file).contains(&self.metadata.entry.0)
             {
                 valid_entry = true;

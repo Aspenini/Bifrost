@@ -87,6 +87,7 @@ impl<T> BlockCache<T> {
         }
     }
 
+    #[cfg(feature = "jit-cranelift")]
     pub(crate) fn clear(&mut self) {
         self.slots.clear();
         self.index.clear();
@@ -265,6 +266,7 @@ mod tests {
                 start: GuestAddress(start),
                 len: 0x1000,
                 generation,
+                writable: false,
             })
         }
     }

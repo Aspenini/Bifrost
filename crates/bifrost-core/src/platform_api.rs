@@ -49,6 +49,8 @@ pub struct CodePage {
     pub start: GuestAddress,
     pub len: u64,
     pub generation: u64,
+    /// Guest writes can reach the page, so code on it can change while a block runs.
+    pub writable: bool,
 }
 
 /// Writes are all-or-nothing on error. Mutation requires exclusive access.
@@ -158,6 +160,9 @@ pub enum Protection {
     Execute,
     ReadWrite,
     ReadExecute,
+    /// Code and data share the page, as in most vintage machines. Writes change the page
+    /// generation, which invalidates translations of the page.
+    ReadWriteExecute,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

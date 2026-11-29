@@ -129,6 +129,7 @@ impl CodegenBackend for Compiler {
         _: &CodegenOptions,
     ) -> Result<MachineCode, CompileError> {
         let isa = block.target().isa();
+        let layout = block.target().register_layout();
         let block = block.as_ref();
         let pcs: Vec<_> = block.instruction_pcs().collect();
         let longest = pcs
@@ -142,8 +143,10 @@ impl CodegenBackend for Compiler {
             })
             .max()
             .unwrap_or(0);
-        if !matches!(isa, GuestIsa::X86_64 | GuestIsa::AArch64)
-            || !block.parameters.is_empty()
+        if !matches!(
+            isa,
+            GuestIsa::X86_64 | GuestIsa::AArch64 | GuestIsa::Custom(_)
+        ) || !block.parameters.is_empty()
             || block.instructions.len() > MAX_BLOCK_OPERATIONS
             || longest > MAX_INSTRUCTION_OPERATIONS
         {
@@ -151,7 +154,7 @@ impl CodegenBackend for Compiler {
         }
 
         let mut context = Context::new();
-        lower::into_function(&mut context.func, self.isa.as_ref(), block)?;
+        lower::into_function(&mut context.func, self.isa.as_ref(), block, layout)?;
         let code = context
             .compile(self.isa.as_ref(), &mut ControlPlane::default())
             .map_err(|error| CompileError::Codegen(format!("{:?}", error.inner)))?;
