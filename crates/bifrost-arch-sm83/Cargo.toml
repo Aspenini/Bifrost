@@ -1,0 +1,18 @@
+[package]
+name = "bifrost-arch-sm83"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+bifrost-core.workspace = true
+bifrost-ir.workspace = true
+bifrost-arch.workspace = true
+
+[dev-dependencies]
+bifrost-runtime = { workspace = true, features = ["interp", "jit-cranelift"] }
+
+[lints]
+workspace = true

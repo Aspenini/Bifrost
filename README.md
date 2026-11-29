@@ -43,6 +43,7 @@ The raw-code examples print `RAX = 42, RIP = 0x1018` for x86-64 and `X0 = 43, PC
 | `bifrost-shader` | Typed SSA shader IR, validator, reference evaluator and WGSL backend |
 | `bifrost-cache` | Cache keys with full key material, memory and directory stores, versioned invalidation |
 | `bifrost-arch-chip8` | CHIP-8 and SUPER-CHIP 1.1 guest frontend with configurable quirks and a disassembler |
+| `bifrost-arch-sm83` | Sharp SM83 (Game Boy, Game Boy Color) frontend with documented T-cycle costs and a disassembler |
 
 See the [execution model](docs/execution-model.md), [ABI bridging](docs/abi-bridging.md), and [capability matrix](docs/capability-matrix.md) for scope and feature requirements. The CLI and [C SDK](docs/sdk.md) run the documented [static Linux ELF](docs/linux-elf.md) and [fixed-base Windows PE](docs/windows-pe.md) subsets.
 

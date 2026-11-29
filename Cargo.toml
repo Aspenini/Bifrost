@@ -29,6 +29,7 @@ members = [
     "crates/bifrost-runtime",
     "crates/bifrost-ffi",
     "crates/bifrost-testkit",
+    "crates/bifrost-arch-sm83",
     "crates/bifrost-arch-chip8",
     "crates/bifrost-cache",
     "crates/bifrost-shader",
@@ -85,6 +86,7 @@ bifrost-os-macos = { path = "crates/bifrost-os-macos", version = "0.1.0", defaul
 bifrost-runtime = { path = "crates/bifrost-runtime", version = "0.1.0", default-features = false }
 bifrost-ffi = { path = "crates/bifrost-ffi", version = "0.1.0", default-features = false }
 bifrost-testkit = { path = "crates/bifrost-testkit", version = "0.1.0", default-features = false }
+bifrost-arch-sm83 = { path = "crates/bifrost-arch-sm83", version = "0.1.0", default-features = false }
 bifrost-arch-chip8 = { path = "crates/bifrost-arch-chip8", version = "0.1.0", default-features = false }
 bifrost-cache = { path = "crates/bifrost-cache", version = "0.1.0", default-features = false }
 bifrost-shader = { path = "crates/bifrost-shader", version = "0.1.0", default-features = false }

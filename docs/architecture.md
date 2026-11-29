@@ -22,6 +22,8 @@ A frontend describes the family's revisions, extensions and quirks with a `bifro
 
 `bifrost-arch-chip8` is a complete custom frontend built this way. It runs on both backends and leaves display, input and timers to the embedding machine. See [ADR 0009](adr/0009-chip8-frontend.md).
 
+`bifrost-arch-sm83` lifts the Game Boy's SM83 with per-instruction cycle costs for cycle-counted machines. See [ADR 0011](adr/0011-sm83-frontend.md).
+
 ## Systems
 
 `bifrost-timing` gives machines a master timebase, accuracy levels, a deterministic event scheduler and a time-ordered interleaver for several processors. `bifrost-bus` maps RAM, ROM and devices into guest memory for the interpreter. See [ADR 0006](adr/0006-timing-and-memory-mapped-buses.md).
