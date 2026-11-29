@@ -61,6 +61,9 @@ pub enum ExecutionError {
     #[cfg(feature = "jit-cranelift")]
     Jit(bifrost_codegen_clif::ExecutionError),
     UnexpectedIrExit,
+    /// Cycle deadlines need a frontend that reports instruction costs and a layout with a
+    /// cycle counter.
+    CyclesUnavailable,
 }
 
 impl fmt::Display for ExecutionError {
@@ -96,6 +99,9 @@ impl fmt::Display for ExecutionError {
             #[cfg(feature = "jit-cranelift")]
             Self::Jit(error) => error.fmt(f),
             Self::UnexpectedIrExit => f.write_str("translated block ended with an unexpected exit"),
+            Self::CyclesUnavailable => f.write_str(
+                "cycle deadlines need a frontend with instruction costs and a cycle counter",
+            ),
         }
     }
 }
@@ -364,6 +370,62 @@ fn run_blocks(
     Ok((ExitReason::BudgetExhausted, retired))
 }
 
+/// The cycle counter register and the largest instruction cost for timed runs.
+fn cycle_source(frontend: Option<&dyn GuestFrontend>) -> Result<(u16, u64), ExecutionError> {
+    let frontend = frontend.ok_or(ExecutionError::CyclesUnavailable)?;
+    let counter = frontend
+        .target()
+        .register_layout()
+        .and_then(bifrost_core::RegisterLayout::cycle_counter)
+        .ok_or(ExecutionError::CyclesUnavailable)?;
+    let max = frontend
+        .max_cycles_per_instruction()
+        .filter(|&max| max > 0)
+        .ok_or(ExecutionError::CyclesUnavailable)?;
+    Ok((counter, u64::from(max)))
+}
+
+/// Runs until the thread's cycle counter reaches `deadline`, the instruction budget is spent,
+/// or another exit occurs, and returns the exit with the instructions retired.
+///
+/// Runs of `(deadline - now) / max_cost` instructions cannot pass the deadline, so blocks
+/// keep their full length until the last stretch, which is single-stepped. The run therefore
+/// stops at the first instruction boundary at or after the deadline.
+fn run_timed(
+    isa: GuestIsa,
+    thread: &mut GuestThread,
+    budget: ExecutionBudget,
+    deadline: u64,
+    (counter, max_cost): (u16, u64),
+    mut run_block: impl FnMut(&mut GuestThread, u64) -> Result<(ExitReason, u64), ExecutionError>,
+) -> Result<(ExitReason, u64), ExecutionError> {
+    let mut remaining = budget.instructions;
+    let mut retired = 0u64;
+    loop {
+        let bifrost_core::CpuState::Custom(state) = &thread.cpu else {
+            return Err(ExecutionError::IsaMismatch(isa));
+        };
+        let now = state
+            .get(counter)
+            .ok_or(ExecutionError::CyclesUnavailable)? as u64;
+        if remaining == 0 || now >= deadline {
+            return Ok((ExitReason::BudgetExhausted, retired));
+        }
+        let step = ((deadline - now) / max_cost).clamp(1, remaining);
+        let (exit, executed) = run_blocks(
+            isa,
+            thread,
+            ExecutionBudget { instructions: step },
+            &mut run_block,
+        )?;
+        retired = retired.saturating_add(executed);
+        match exit {
+            ExitReason::BudgetExhausted => remaining -= step,
+            other => return Ok((other, retired)),
+        }
+    }
+}
+
 /// Which execution strategies this build can use for `target` on the current host. A
 /// `frontend` marks targets that run through [`GuestFrontend`] rather than a built-in one.
 pub fn strategy_availability(target: &GuestTarget, frontend: bool) -> StrategyAvailability {
@@ -528,6 +590,26 @@ impl<'a> RawInterpreter<'a> {
     /// by the difference across a run.
     pub const fn retired_instructions(&self) -> u64 {
         self.retired
+    }
+
+    /// Runs until the thread's cycle counter reaches `deadline`: the run stops at the first
+    /// instruction boundary at or after it, at the end of `budget`, or at another exit. A
+    /// reached deadline and a spent budget both return [`ExitReason::BudgetExhausted`]; the
+    /// cycle counter tells them apart. The frontend must report
+    /// [`GuestFrontend::max_cycles_per_instruction`] and its layout a cycle counter.
+    pub fn run_until_cycle(
+        &mut self,
+        thread: &mut GuestThread,
+        budget: ExecutionBudget,
+        deadline: u64,
+    ) -> Result<ExitReason, ExecutionError> {
+        let source = cycle_source(self.frontend)?;
+        let isa = self.isa;
+        let (exit, retired) = run_timed(isa, thread, budget, deadline, source, |thread, limit| {
+            self.run_block(thread, limit)
+        })?;
+        self.retired = self.retired.saturating_add(retired);
+        Ok(exit)
     }
 
     /// Releases the memory and trace borrows and keeps the verified blocks and the retired

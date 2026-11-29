@@ -1,7 +1,7 @@
 use super::cache::BlockCache;
 use super::{
-    CacheStats, ExecutionError, GuestFrontend, block_limit, check_isa, helper_error, helpers,
-    lift_block, report_lift_failure, run_blocks, service_exit, validate,
+    CacheStats, ExecutionError, GuestFrontend, block_limit, check_isa, cycle_source, helper_error,
+    helpers, lift_block, report_lift_failure, run_blocks, run_timed, service_exit, validate,
 };
 use bifrost_codegen::{CodegenBackend, CodegenOptions};
 use bifrost_codegen_clif::{BlockExit, Compiler, MachineCode, PublishedBlock};
@@ -130,6 +130,23 @@ impl<'a, M: JitMemoryManager> RawJit<'a, M> {
     /// including those before a service or fault exit.
     pub const fn retired_instructions(&self) -> u64 {
         self.retired
+    }
+
+    /// Runs until the thread's cycle counter reaches `deadline`, with the semantics of
+    /// [`super::RawInterpreter::run_until_cycle`].
+    pub fn run_until_cycle(
+        &mut self,
+        thread: &mut GuestThread,
+        budget: ExecutionBudget,
+        deadline: u64,
+    ) -> Result<ExitReason, ExecutionError> {
+        let source = cycle_source(self.frontend)?;
+        let isa = self.isa;
+        let (exit, retired) = run_timed(isa, thread, budget, deadline, source, |thread, limit| {
+            self.run_block(thread, limit)
+        })?;
+        self.retired = self.retired.saturating_add(retired);
+        Ok(exit)
     }
 
     /// Releases the memory and trace borrows and keeps the compiler, the published blocks and

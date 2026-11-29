@@ -32,6 +32,13 @@ pub trait GuestFrontend: Send + Sync {
         0
     }
 
+    /// The largest number of clock cycles one instruction can add to the layout's cycle
+    /// counter, or `None` when the frontend does not count cycles. Executors use it to run
+    /// to a cycle deadline without passing it by more than the final instruction.
+    fn max_cycles_per_instruction(&self) -> Option<u32> {
+        None
+    }
+
     fn helpers(&self) -> &dyn StateHelpers {
         &NoHelpers
     }

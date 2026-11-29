@@ -237,6 +237,7 @@ impl RegisterSpec {
 pub struct RegisterLayout {
     registers: Arc<[RegisterSpec]>,
     stack_pointer: Option<u16>,
+    cycle_counter: Option<u16>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -249,6 +250,8 @@ pub enum LayoutError {
     DuplicateName(&'static str),
     /// The stack pointer index is outside the layout or names a vector register.
     StackPointer(u16),
+    /// The cycle counter index is outside the layout or is not a 64-bit integer register.
+    CycleCounter(u16),
 }
 
 impl fmt::Display for LayoutError {
@@ -259,6 +262,9 @@ impl fmt::Display for LayoutError {
             Self::Width(name) => write!(f, "register {name} has an unsupported width"),
             Self::DuplicateName(name) => write!(f, "register {name} appears twice"),
             Self::StackPointer(index) => write!(f, "register {index} cannot be the stack pointer"),
+            Self::CycleCounter(index) => {
+                write!(f, "register {index} cannot be the cycle counter")
+            }
         }
     }
 }
@@ -300,7 +306,26 @@ impl RegisterLayout {
         Ok(Self {
             registers: registers.into(),
             stack_pointer,
+            cycle_counter: None,
         })
+    }
+
+    /// Names the 64-bit integer register that counts the guest's clock cycles. Frontends add
+    /// each instruction's cost to it, and executors stop at cycle deadlines by reading it.
+    pub fn with_cycle_counter(mut self, index: u16) -> Result<Self, LayoutError> {
+        let valid = self
+            .registers
+            .get(usize::from(index))
+            .is_some_and(|register| register.kind == RegisterKind::Integer && register.bits == 64);
+        if !valid {
+            return Err(LayoutError::CycleCounter(index));
+        }
+        self.cycle_counter = Some(index);
+        Ok(self)
+    }
+
+    pub const fn cycle_counter(&self) -> Option<u16> {
+        self.cycle_counter
     }
 
     pub fn registers(&self) -> &[RegisterSpec] {
@@ -352,6 +377,12 @@ impl CustomState {
     }
 
     /// The register's bits, or `None` outside the layout.
+    /// The guest clock cycles counted so far, when the layout has a cycle counter.
+    pub fn cycles(&self) -> Option<u64> {
+        let counter = self.layout.cycle_counter()?;
+        self.get(counter).map(|cycles| cycles as u64)
+    }
+
     pub fn get(&self, index: u16) -> Option<u128> {
         self.registers.get(usize::from(index)).copied()
     }

@@ -147,6 +147,19 @@ impl InstructionBuilder {
         });
     }
 
+    /// Adds `cycles`, a 64-bit value, to the cycle counter register `counter`.
+    pub fn add_cycles(&mut self, counter: Register, cycles: ValueId) {
+        let total = self.read(counter);
+        let total = self.int(IntOp::Add, total, cycles);
+        self.write(counter, total);
+    }
+
+    /// Adds a fixed number of cycles to the cycle counter register `counter`.
+    pub fn charge_cycles(&mut self, counter: Register, cycles: u64) {
+        let cycles = self.constant(Type::I64, u128::from(cycles));
+        self.add_cycles(counter, cycles);
+    }
+
     /// Continues at the following instruction, which lets a block grow past this one.
     pub fn finish_next(mut self) -> IrFunction {
         let next = self.address(self.next_pc());

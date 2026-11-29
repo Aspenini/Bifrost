@@ -26,6 +26,8 @@ A frontend describes the family's revisions, extensions and quirks with a `bifro
 
 `bifrost-timing` gives machines a master timebase, accuracy levels, a deterministic event scheduler and a time-ordered interleaver for several processors. `bifrost-bus` maps RAM, ROM and devices into guest memory for the interpreter. See [ADR 0006](adr/0006-timing-and-memory-mapped-buses.md).
 
+Frontends that count cycles charge each instruction's cost to a cycle counter register, and `run_until_cycle` stops a CPU at the first instruction boundary at or after a deadline, on the interpreter and the JIT. See [ADR 0010](adr/0010-cycle-counted-execution.md).
+
 `bifrost-sysops` expresses host services as typed operations that a `HostAdapter` performs: the sandboxed `StdHost`, the deterministic `VirtualHost`, or a `Replay` of a recorded `Journal`. See [ADR 0007](adr/0007-system-operations-and-host-adapters.md).
 
 `bifrost-graphics`, `bifrost-shader` and `bifrost-cache` give machines optional video output, a guest shader IR with a WGSL backend, and artifact caches keyed by everything that determines an artifact. See [ADR 0008](adr/0008-graphics-shaders-and-caching.md).
