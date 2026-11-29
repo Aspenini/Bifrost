@@ -333,12 +333,13 @@ impl<'a, M: JitMemoryManager, G: GuestMemory> RawJit<'a, M, G> {
             &mut self.deadline,
         );
         let pcs = published.guest_pcs();
+        let steps = self.trace.records_steps();
         // Record one step for each guest instruction up to and including `last`.
         let mut record = |last: Option<GuestAddress>| {
             let count = last
                 .and_then(|last| pcs.iter().position(|&pc| pc == last))
                 .map_or(pcs.len(), |index| index + 1);
-            for &pc in &pcs[..count] {
+            for &pc in &pcs[..count * usize::from(steps)] {
                 self.trace.record(TraceEvent::Step {
                     thread: thread.id,
                     pc,

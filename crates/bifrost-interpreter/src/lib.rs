@@ -224,10 +224,12 @@ impl<'a> Interpreter<'a> {
                 actual,
             });
         }
-        trace.record(TraceEvent::Step {
-            thread: thread.id,
-            pc,
-        });
+        if trace.records_steps() {
+            trace.record(TraceEvent::Step {
+                thread: thread.id,
+                pc,
+            });
+        }
 
         while let Some(inst) = block
             .instructions

@@ -2,7 +2,10 @@
 
 use bifrost_core::{CodePage, GuestAddress, GuestMemoryRead};
 use bifrost_ir::{CodeSpan, MAX_BLOCK_INSTRUCTIONS};
-use std::collections::HashMap;
+use std::{
+    collections::HashMap,
+    hash::{BuildHasherDefault, Hasher},
+};
 
 const NONE: usize = usize::MAX;
 
@@ -28,6 +31,32 @@ struct Key {
     generation: u64,
 }
 
+/// A multiplicative hash for the integer fields of [`Key`]. Every block entry looks a key up,
+/// and a cryptographic hash would cost more than the lookup it guards. Guest code can choose
+/// colliding PCs, which only slows its own lookups.
+#[derive(Default)]
+struct KeyHasher(u64);
+
+impl Hasher for KeyHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.write_u64(u64::from(byte));
+        }
+    }
+
+    fn write_u32(&mut self, value: u32) {
+        self.write_u64(u64::from(value));
+    }
+
+    fn write_u64(&mut self, value: u64) {
+        self.0 = (self.0.rotate_left(5) ^ value).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
 struct Slot<T> {
     key: Key,
     pages: Box<[CodePage]>,
@@ -39,7 +68,7 @@ struct Slot<T> {
 
 pub(crate) struct BlockCache<T> {
     slots: Vec<Slot<T>>,
-    index: HashMap<Key, usize>,
+    index: HashMap<Key, usize, BuildHasherDefault<KeyHasher>>,
     free: Vec<usize>,
     newest: usize,
     oldest: usize,
@@ -65,17 +94,22 @@ pub(crate) fn code_pages(memory: &dyn GuestMemoryRead, span: CodeSpan) -> Option
     Some(pages.into_boxed_slice())
 }
 
-fn current(memory: &dyn GuestMemoryRead, pages: &[CodePage]) -> bool {
-    pages
-        .iter()
-        .all(|page| memory.code_page(page.start) == Some(*page))
+fn current(memory: &dyn GuestMemoryRead, pages: &[CodePage], entry: CodePage) -> bool {
+    // The entry page was just read; most blocks lie within it.
+    pages.iter().all(|page| {
+        if page.start == entry.start {
+            *page == entry
+        } else {
+            memory.code_page(page.start) == Some(*page)
+        }
+    })
 }
 
 impl<T> BlockCache<T> {
     pub(crate) fn new(capacity: usize) -> Self {
         Self {
             slots: Vec::new(),
-            index: HashMap::new(),
+            index: HashMap::default(),
             free: Vec::new(),
             newest: NONE,
             oldest: NONE,
@@ -130,10 +164,11 @@ impl<T> BlockCache<T> {
         whole: bool,
     ) -> Option<usize> {
         let limit = limit.clamp(1, MAX_BLOCK_INSTRUCTIONS);
-        let Some(generation) = memory.code_page(pc).map(|page| page.generation) else {
+        let Some(entry) = memory.code_page(pc) else {
             self.misses = self.misses.saturating_add(1);
             return None;
         };
+        let generation = entry.generation;
         let complete = Key {
             pc,
             limit: MAX_BLOCK_INSTRUCTIONS,
@@ -146,7 +181,7 @@ impl<T> BlockCache<T> {
         };
         let found = [complete, limited].into_iter().find_map(|key| {
             let slot = *self.index.get(&key)?;
-            if !current(memory, &self.slots[slot].pages) {
+            if !current(memory, &self.slots[slot].pages, entry) {
                 self.remove(slot);
                 return None;
             }

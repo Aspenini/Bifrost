@@ -52,6 +52,21 @@ fn kernels() -> Vec<Kernel> {
             instructions: 1 + 5 * n,
         },
         Kernel {
+            // The arm64-alu work six times per iteration: the difference from arm64-alu per
+            // guest instruction is the cost of entering and leaving a block.
+            name: "arm64-alu-long",
+            isa: GuestIsa::AArch64,
+            // movz x1, #1000; loop: 6 x (add x0, x0, #1; add x2, x2, x0; eor x3, x3, x2);
+            // sub x1, x1, #1; cbnz x1, loop; svc #0
+            code: arm64(
+                &std::iter::once(0xd280_7d01)
+                    .chain([0x9100_0400, 0x8b00_0042, 0xca02_0063].repeat(6))
+                    .chain([0xd100_0421, 0xb5ff_fda1, 0xd400_0001])
+                    .collect::<Vec<_>>(),
+            ),
+            instructions: 1 + 20 * n,
+        },
+        Kernel {
             name: "arm64-copy",
             isa: GuestIsa::AArch64,
             // movz x1, #1000; loop: ldr x4, [x5], #8; str x4, [x6], #8;

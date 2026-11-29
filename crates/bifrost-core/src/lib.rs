@@ -229,10 +229,20 @@ pub struct GuestFault {
 /// A sink borrowed by the caller. Implementations may keep local event state.
 pub trait TraceSink {
     fn record(&mut self, event: TraceEvent);
+
+    /// Whether the sink keeps [`TraceEvent::Step`] events. Executors skip recording steps
+    /// for sinks that discard them; other events are always recorded.
+    fn records_steps(&self) -> bool {
+        true
+    }
 }
 
 impl TraceSink for () {
     fn record(&mut self, _: TraceEvent) {}
+
+    fn records_steps(&self) -> bool {
+        false
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
