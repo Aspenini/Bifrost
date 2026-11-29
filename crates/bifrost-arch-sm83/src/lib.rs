@@ -213,6 +213,8 @@ impl Sm83 {
         let lift = Lift {
             ir,
             pc: pc.0 as u16,
+            len: u64::from(len),
+            charged: 0,
         };
         lift.instruction(bytes)
     }
@@ -268,9 +270,17 @@ enum Flag {
 const R8: [u16; 8] = [B, C, D, E, H, L, u16::MAX, A];
 
 /// Emits the IR of one instruction.
+///
+/// Cycles are charged as the instruction progresses: its fetch first, then 4 T-cycles for
+/// each memory access, so the cycle counter at an access is the end of that access's
+/// M-cycle. The remainder of the documented cost is charged when the instruction ends.
 struct Lift {
     ir: InstructionBuilder,
     pc: u16,
+    /// The instruction length in bytes; each byte is a 4-cycle fetch.
+    len: u64,
+    /// Cycles charged so far.
+    charged: u64,
 }
 
 impl Lift {
@@ -290,13 +300,33 @@ impl Lift {
         self.ir.write(Register::Custom(register), value);
     }
 
+    fn charge(&mut self, cycles: u64) {
+        if cycles > 0 {
+            self.ir.charge_cycles(Register::Custom(CYCLES), cycles);
+            self.charged += cycles;
+        }
+    }
+
+    /// Charges the instruction's fetch, if not yet charged, and the access's own M-cycle.
+    fn before_access(&mut self) {
+        let fetch = self.len * 4;
+        self.charge(fetch.saturating_sub(self.charged));
+        self.charge(4);
+    }
+
+    /// Charges what remains of the instruction's documented cost.
     fn cost(&mut self, cycles: u64) {
-        self.ir.charge_cycles(Register::Custom(CYCLES), cycles);
+        debug_assert!(cycles >= self.charged, "costs cover every access");
+        self.charge(cycles - self.charged);
     }
 
     fn cost_if(&mut self, condition: ValueId, taken: u64, not_taken: u64) {
-        let taken = self.ir.constant(Type::I64, u128::from(taken));
-        let not_taken = self.ir.constant(Type::I64, u128::from(not_taken));
+        let taken = self
+            .ir
+            .constant(Type::I64, u128::from(taken - self.charged));
+        let not_taken = self
+            .ir
+            .constant(Type::I64, u128::from(not_taken - self.charged));
         let cycles = self.ir.select(condition, taken, not_taken);
         self.ir.add_cycles(Register::Custom(CYCLES), cycles);
     }
@@ -428,24 +458,31 @@ impl Lift {
         self.cast(address, Type::I64)
     }
 
-    fn load_at(&mut self, wide: ValueId) -> ValueId {
+    /// Loads a byte. A `timed` access charges its M-cycle first.
+    fn load_at(&mut self, wide: ValueId, timed: bool) -> ValueId {
+        if timed {
+            self.before_access();
+        }
         let address = self.ir.to_address(wide);
         self.ir.load(address, BYTE)
     }
 
-    fn store_at(&mut self, wide: ValueId, value: ValueId) {
+    fn store_at(&mut self, wide: ValueId, value: ValueId, timed: bool) {
+        if timed {
+            self.before_access();
+        }
         let address = self.ir.to_address(wide);
         self.ir.store(address, value, BYTE);
     }
 
     fn load(&mut self, address: ValueId) -> ValueId {
         let wide = self.wide(address);
-        self.load_at(wide)
+        self.load_at(wide, true)
     }
 
     fn store(&mut self, address: ValueId, value: ValueId) {
         let wide = self.wide(address);
-        self.store_at(wide, value);
+        self.store_at(wide, value, true);
     }
 
     /// The 8-bit operand `code`, where 6 reads `(HL)`.
@@ -510,10 +547,12 @@ impl Lift {
             .shift(ShiftOp::LogicalRight, value, eight, ShiftCount::ModuloWidth);
         let high = self.cast(high, Type::I8);
         let low = self.cast(value, Type::I8);
+        // Conditional pushes are untimed, so an untaken branch costs only its fetch.
+        let timed = taken.is_none();
         let high_at = self.stack_address(high_at, taken);
-        self.store_at(high_at, high);
+        self.store_at(high_at, high, timed);
         let low_at = self.stack_address(low_at, taken);
-        self.store_at(low_at, low);
+        self.store_at(low_at, low, timed);
         let moved = self.op(IntOp::Sub, sp, two);
         let new_sp = match taken {
             None => moved,
@@ -529,10 +568,11 @@ impl Lift {
         let one = self.k16(1);
         let two = self.k16(2);
         let high_at = self.op(IntOp::Add, sp, one);
+        let timed = taken.is_none();
         let low_at = self.stack_address(sp, taken);
-        let low = self.load_at(low_at);
+        let low = self.load_at(low_at, timed);
         let high_at = self.stack_address(high_at, taken);
-        let high = self.load_at(high_at);
+        let high = self.load_at(high_at, timed);
         let moved = self.op(IntOp::Add, sp, two);
         let new_sp = match taken {
             None => moved,
@@ -991,8 +1031,8 @@ impl Lift {
                 return Ok(self.jump_value(target));
             }
             0xc9 => {
-                self.cost(16);
                 let target = self.pop(None);
+                self.cost(16);
                 return Ok(self.jump_value(target));
             }
             // POP r16
@@ -1049,16 +1089,16 @@ impl Lift {
                 return Ok(self.jump_value(target));
             }
             0xcd => {
-                self.cost(24);
                 let ret = self.k16(next);
                 self.push(ret, None);
+                self.cost(24);
                 return Ok(self.jump_to(n16));
             }
             // RST
             0xc7 | 0xcf | 0xd7 | 0xdf | 0xe7 | 0xef | 0xf7 | 0xff => {
-                self.cost(16);
                 let ret = self.k16(next);
                 self.push(ret, None);
+                self.cost(16);
                 return Ok(self.jump_to(u16::from(y) * 8));
             }
             0xe0 | 0xf0 | 0xe2 | 0xf2 | 0xea | 0xfa => {

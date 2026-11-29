@@ -797,3 +797,84 @@ fn lengths_and_mnemonics() {
     assert!(Sm83::new(&cgb).unwrap().double_speed());
     assert!(!Sm83::dmg().double_speed());
 }
+
+/// Records the cycle of every data access.
+struct Clocked {
+    ram: AddressSpace,
+    now: u64,
+    accesses: Vec<(u64, u64, bool)>,
+}
+
+impl GuestMemoryRead for Clocked {
+    fn read(&self, address: GuestAddress, output: &mut [u8]) -> Result<(), MemoryError> {
+        self.ram.read(address, output)
+    }
+
+    fn fetch(&self, address: GuestAddress, output: &mut [u8]) -> Result<(), MemoryError> {
+        self.ram.fetch(address, output)
+    }
+
+    fn code_page(&self, address: GuestAddress) -> Option<bifrost_core::CodePage> {
+        self.ram.code_page(address)
+    }
+}
+
+impl GuestMemory for Clocked {
+    fn set_time(&mut self, cycles: u64) {
+        self.now = cycles;
+    }
+
+    fn write(&mut self, address: GuestAddress, bytes: &[u8]) -> Result<(), MemoryError> {
+        self.accesses.push((self.now, address.0, true));
+        self.ram.write(address, bytes)
+    }
+}
+
+#[test]
+fn accesses_happen_at_their_m_cycle() {
+    use bifrost_core::{ExecutionPolicy, ExecutionStrategy};
+    use bifrost_runtime::raw::Engine;
+    #[rustfmt::skip]
+    let program = [
+        0x77,             // 0100 LD (HL), A: 0-8, writes at 8
+        0x08, 0x00, 0xc1, // 0101 LD ($C100), SP: 8-28, writes at 8 + 16 and 8 + 20
+        0xc5,             // 0104 PUSH BC: 28-44, writes at 28 + 8 and 28 + 12
+        0xcd, 0x0a, 0x01, // 0105 CALL $010A: 44-68, writes at 44 + 16 and 44 + 20
+        0x00, 0x00,
+        0x76,             // 010A HALT
+    ];
+    let frontend = Sm83::dmg();
+    let mut strategies = vec![ExecutionStrategy::Interpreter];
+    if cfg!(all(
+        any(target_arch = "x86_64", target_arch = "aarch64"),
+        any(target_os = "linux", target_os = "windows")
+    )) {
+        strategies.push(ExecutionStrategy::Jit);
+    }
+    for strategy in strategies {
+        let mut memory = Clocked {
+            ram: memory(&program),
+            now: 0,
+            accesses: Vec::new(),
+        };
+        let mut guest = thread(Regs {
+            h: 0xc0,
+            sp: 0xd000,
+            ..Regs::default()
+        });
+        let mut engine =
+            Engine::new(&ExecutionPolicy::only(strategy), &frontend, &mut memory).unwrap();
+        engine
+            .run(
+                &frontend,
+                &mut memory,
+                &mut guest,
+                ExecutionBudget { instructions: 10 },
+                None,
+            )
+            .unwrap();
+        let times: Vec<u64> = memory.accesses.iter().map(|access| access.0).collect();
+        assert_eq!(times, [8, 24, 28, 36, 40, 60, 64], "{strategy:?}");
+        assert_eq!(state(&guest).cycles(), Some(8 + 20 + 16 + 24));
+    }
+}
