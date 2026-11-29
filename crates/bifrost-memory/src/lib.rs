@@ -622,6 +622,10 @@ impl AddressSpace {
 }
 
 impl GuestMemoryRead for AddressSpace {
+    fn identity(&self) -> Option<u64> {
+        Some(self.id.0)
+    }
+
     fn read(&self, address: GuestAddress, output: &mut [u8]) -> Result<(), MemoryError> {
         self.copy_out(address, output, AccessKind::Read)
     }

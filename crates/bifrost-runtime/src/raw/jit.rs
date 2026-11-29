@@ -5,10 +5,11 @@ use super::{
 };
 use bifrost_codegen::{CodegenBackend, CodegenOptions};
 use bifrost_codegen_clif::{BlockExit, Compiler, MachineCode, PublishedBlock};
+use bifrost_core::GuestMemory;
 use bifrost_core::{GuestAddress, GuestIsa, GuestTarget, GuestThread, TraceEvent, TraceSink};
 use bifrost_executor::{ExecutionBudget, Executor, ExitReason};
 use bifrost_host::jit::JitMemoryManager;
-use bifrost_memory::{AddressSpace, AddressSpaceId};
+use bifrost_memory::AddressSpace;
 
 #[cfg(all(
     target_os = "linux",
@@ -31,7 +32,7 @@ pub struct JitState<M: JitMemoryManager> {
     compiler: Compiler,
     manager: M,
     cache: BlockCache<PublishedBlock<M::Image>>,
-    cache_owner: AddressSpaceId,
+    cache_owner: Option<u64>,
     retired: u64,
 }
 
@@ -45,19 +46,21 @@ impl<M: JitMemoryManager> JitState<M> {
     }
 }
 
-pub struct RawJit<'a, M: JitMemoryManager> {
+/// A Cranelift JIT over guest memory `G`, an [`AddressSpace`] unless the embedder supplies
+/// its own [`GuestMemory`], such as a machine's memory map with devices.
+pub struct RawJit<'a, M: JitMemoryManager, G: GuestMemory = AddressSpace> {
     isa: GuestIsa,
     frontend: Option<&'a dyn GuestFrontend>,
     compiler: Compiler,
-    memory: &'a mut AddressSpace,
+    memory: &'a mut G,
     trace: &'a mut dyn TraceSink,
     manager: M,
     cache: BlockCache<PublishedBlock<M::Image>>,
-    cache_owner: AddressSpaceId,
+    cache_owner: Option<u64>,
     retired: u64,
 }
 
-impl<'a, M: JitMemoryManager> RawJit<'a, M> {
+impl<'a, M: JitMemoryManager, G: GuestMemory> RawJit<'a, M, G> {
     #[cfg(all(
         any(
             feature = "linux-elf",
@@ -73,7 +76,7 @@ impl<'a, M: JitMemoryManager> RawJit<'a, M> {
 
     pub fn new(
         target: &GuestTarget,
-        memory: &'a mut AddressSpace,
+        memory: &'a mut G,
         trace: &'a mut dyn TraceSink,
         manager: M,
     ) -> Result<Self, ExecutionError> {
@@ -82,11 +85,11 @@ impl<'a, M: JitMemoryManager> RawJit<'a, M> {
 
     pub(crate) fn for_isa(
         isa: GuestIsa,
-        memory: &'a mut AddressSpace,
+        memory: &'a mut G,
         trace: &'a mut dyn TraceSink,
         manager: M,
     ) -> Result<Self, ExecutionError> {
-        let cache_owner = memory.id();
+        let cache_owner = memory.identity();
         Ok(Self {
             isa,
             frontend: None,
@@ -104,7 +107,7 @@ impl<'a, M: JitMemoryManager> RawJit<'a, M> {
     /// with a compile error rather than running another way.
     pub fn with_frontend(
         frontend: &'a dyn GuestFrontend,
-        memory: &'a mut AddressSpace,
+        memory: &'a mut G,
         trace: &'a mut dyn TraceSink,
         manager: M,
     ) -> Result<Self, ExecutionError> {
@@ -113,7 +116,7 @@ impl<'a, M: JitMemoryManager> RawJit<'a, M> {
         Ok(jit)
     }
 
-    pub fn memory_mut(&mut self) -> &mut AddressSpace {
+    pub fn memory_mut(&mut self) -> &mut G {
         self.memory
     }
 
@@ -169,7 +172,7 @@ impl<'a, M: JitMemoryManager> RawJit<'a, M> {
     pub fn attach(
         state: JitState<M>,
         frontend: &'a dyn GuestFrontend,
-        memory: &'a mut AddressSpace,
+        memory: &'a mut G,
         trace: &'a mut dyn TraceSink,
     ) -> Self {
         let mut cache = state.cache;
@@ -207,9 +210,9 @@ impl<'a, M: JitMemoryManager> RawJit<'a, M> {
             return Ok((ExitReason::Fault(fault), 0));
         }
         let pc = thread.cpu.pc();
-        if self.cache_owner != self.memory.id() {
+        if self.cache_owner != self.memory.identity() {
             self.cache.clear();
-            self.cache_owner = self.memory.id();
+            self.cache_owner = self.memory.identity();
         }
         let lift_limit = block_limit(limit);
         let owned;
@@ -300,7 +303,7 @@ impl<'a, M: JitMemoryManager> RawJit<'a, M> {
     }
 }
 
-impl<M: JitMemoryManager> Executor for RawJit<'_, M> {
+impl<M: JitMemoryManager, G: GuestMemory> Executor for RawJit<'_, M, G> {
     type Error = ExecutionError;
 
     fn run(
@@ -318,7 +321,7 @@ impl<M: JitMemoryManager> Executor for RawJit<'_, M> {
 }
 
 #[cfg(feature = "abi-bridge")]
-impl<M: JitMemoryManager> bifrost_bridge::BridgeBackend for RawJit<'_, M> {
+impl<M: JitMemoryManager, G: GuestMemory> bifrost_bridge::BridgeBackend for RawJit<'_, M, G> {
     type Error = ExecutionError;
     fn step(&mut self, thread: &mut GuestThread) -> Result<ExitReason, ExecutionError> {
         RawJit::step(self, thread)

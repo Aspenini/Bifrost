@@ -403,3 +403,97 @@ fn detached_executors_resume_with_their_translations() {
         assert_eq!(jit.cache_stats().resident, 0);
     }
 }
+
+/// Guest RAM with one device register at `DEVICE` that records writes and counts reads.
+struct DeviceMemory {
+    ram: AddressSpace,
+    writes: Vec<u8>,
+    reads: std::cell::Cell<u8>,
+}
+
+const DEVICE: Addr = Addr(0x10f0);
+
+impl GuestMemoryRead for DeviceMemory {
+    fn read(
+        &self,
+        address: Addr,
+        output: &mut [u8],
+    ) -> Result<(), bifrost_runtime::core::MemoryError> {
+        if address == DEVICE {
+            self.reads.set(self.reads.get() + 1);
+            output.fill(self.reads.get());
+            return Ok(());
+        }
+        self.ram.read(address, output)
+    }
+
+    fn fetch(
+        &self,
+        address: Addr,
+        output: &mut [u8],
+    ) -> Result<(), bifrost_runtime::core::MemoryError> {
+        self.ram.fetch(address, output)
+    }
+
+    fn code_page(&self, address: Addr) -> Option<bifrost_runtime::core::CodePage> {
+        self.ram.code_page(address)
+    }
+}
+
+impl GuestMemory for DeviceMemory {
+    fn write(
+        &mut self,
+        address: Addr,
+        bytes: &[u8],
+    ) -> Result<(), bifrost_runtime::core::MemoryError> {
+        if address == DEVICE {
+            self.writes.extend_from_slice(bytes);
+            return Ok(());
+        }
+        self.ram.write(address, bytes)
+    }
+}
+
+#[cfg(all(
+    feature = "jit-cranelift",
+    any(target_arch = "x86_64", target_arch = "aarch64"),
+    any(target_os = "linux", target_os = "windows")
+))]
+#[test]
+fn the_jit_runs_over_embedder_memory_with_devices() {
+    use bifrost_runtime::raw::{RawJit, SystemJitMemory};
+
+    let frontend = Accumulator::new();
+    // A = 42, store A to the device twice, then request service 1.
+    let program = [0x01, 0x2a, 0x04, 0xf0, 0x02, 0x01, 0x04, 0xf0, 0xff, 0x01];
+    let mut ram = AddressSpace::new(4096, 1).unwrap();
+    ram.map(CODE, 4096, Protection::ReadWrite).unwrap();
+    ram.write(CODE, &program).unwrap();
+    ram.protect(CODE, 4096, Protection::ReadExecute).unwrap();
+    let mut memory = DeviceMemory {
+        ram,
+        writes: Vec::new(),
+        reads: std::cell::Cell::new(0),
+    };
+    assert_eq!(memory.identity(), None);
+    let mut trace = ();
+    let mut guest = thread(&frontend);
+    let mut jit =
+        RawJit::with_frontend(&frontend, &mut memory, &mut trace, SystemJitMemory).unwrap();
+    for _ in 0..2 {
+        guest.cpu.set_pc(CODE);
+        let exit = jit
+            .run(&mut guest, ExecutionBudget { instructions: 100 })
+            .unwrap();
+        assert!(matches!(exit, ExitReason::Service { data: 1, .. }));
+    }
+    assert!(
+        jit.cache_stats().hits > 0,
+        "translations are reused over embedder memory"
+    );
+    // The device saw every store, and RAM at its address never changed.
+    assert_eq!(jit.memory_mut().writes, [42, 43, 42, 43]);
+    let mut byte = [0xff; 1];
+    jit.memory_mut().ram.read(DEVICE, &mut byte).unwrap();
+    assert_eq!(byte, [0]);
+}

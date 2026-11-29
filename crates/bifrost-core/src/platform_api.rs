@@ -41,6 +41,14 @@ pub trait GuestMemoryRead {
     fn code_page(&self, _address: GuestAddress) -> Option<CodePage> {
         None
     }
+
+    /// Distinguishes memories whose code-page generations are independent, for the lifetime
+    /// of the process. Executors that keep translations across runs discard them when the
+    /// identity changes. Memories without one return `None`, and their embedders keep each
+    /// executor on one memory.
+    fn identity(&self) -> Option<u64> {
+        None
+    }
 }
 
 /// A guest page and the generation of its current bytes, permissions and mapping.

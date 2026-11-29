@@ -7,9 +7,8 @@
 //! self-modifying writes. Device regions are never cached, because a device may return
 //! different bytes on every read.
 //!
-//! The bus implements [`GuestMemory`], so the interpreter runs guest code against it directly.
-//! The Cranelift backend requires a `bifrost_memory::AddressSpace`, so machines that need a
-//! JIT place their RAM in an address space and route device accesses through service exits.
+//! The bus implements [`GuestMemory`], so the interpreter and the Cranelift JIT both run
+//! guest code against it directly. Device accesses reach the devices from compiled code too.
 
 use bifrost_core::{
     AccessKind, CodePage, GuestAddress, GuestMemory, GuestMemoryRead, MemoryError, Protection,
