@@ -178,3 +178,51 @@ fn rejects_noncanonical_return_target_before_advancing_stack() {
     assert_eq!(thread.cpu.sp(), Addr(0x2000));
     assert_eq!(thread.cpu.pc(), ENTRY);
 }
+
+#[test]
+fn the_built_in_frontend_runs_through_every_executor_path() {
+    use bifrost_runtime::{
+        core::{ExecutionPolicy, ExecutionStrategy},
+        raw::{Engine, RawInterpreter, X86_64Frontend},
+    };
+    let frontend = X86_64Frontend::new();
+    let run_direct = || {
+        let (mut memory, mut thread) = fixture(MOVE_AND_ADD);
+        memory
+            .map(Addr(0x2000), 4096, Protection::ReadWrite)
+            .unwrap();
+        cpu(&mut thread).gpr[4] = 0x3000;
+        let mut trace = ();
+        let mut interpreter = RawInterpreter::with_frontend(&frontend, &mut memory, &mut trace);
+        let budget = ExecutionBudget { instructions: 4 };
+        let exit = interpreter.run(&mut thread, budget).unwrap();
+        (exit, cpu(&mut thread).gpr[0])
+    };
+    let (exit, rax) = run_direct();
+    assert_eq!(rax, 42);
+
+    let (mut memory, mut thread) = fixture(MOVE_AND_ADD);
+    memory
+        .map(Addr(0x2000), 4096, Protection::ReadWrite)
+        .unwrap();
+    cpu(&mut thread).gpr[4] = 0x3000;
+    let policy = ExecutionPolicy::only(ExecutionStrategy::Interpreter);
+    let mut engine = Engine::new(&policy, &frontend, &mut memory).unwrap();
+    let budget = ExecutionBudget { instructions: 4 };
+    let (engine_exit, retired) = engine
+        .run(&frontend, &mut memory, &mut thread, budget, None)
+        .unwrap();
+    assert_eq!(
+        (engine_exit, retired, cpu(&mut thread).gpr[0]),
+        (exit, 4, 42)
+    );
+
+    // Lift errors that are not guest faults keep their dedicated variant.
+    let (mut memory, mut thread) = fixture(&[0x0f, 0x05]);
+    let mut trace = ();
+    let mut interpreter = RawInterpreter::with_frontend(&frontend, &mut memory, &mut trace);
+    assert!(matches!(
+        interpreter.run(&mut thread, ExecutionBudget { instructions: 1 }),
+        Err(ExecutionError::Lift(_))
+    ));
+}

@@ -1,5 +1,9 @@
 //! Common embedding API for the bare x86-64 and ARM64 execution profiles and for custom
 //! architectures supplied as a [`GuestFrontend`](bifrost_ir::GuestFrontend).
+//!
+//! Every executor runs a `GuestFrontend`. The built-in instruction sets are frontends too,
+//! `X86_64Frontend` and `Arm64Frontend`, which `RawInterpreter::new` and `RawJit::new`
+//! select from the target, so built-in and custom architectures share one execution path.
 
 #[cfg(any(feature = "guest-x86_64", feature = "guest-aarch64"))]
 use bifrost_core::FaultClass;
@@ -9,21 +13,22 @@ use bifrost_core::{
     AccessKind, ExecutionStrategy, GuestAddress, GuestFault, GuestIsa, GuestMemoryRead,
     GuestTarget, GuestThread, StrategyAvailability, TraceEvent, TraceSink,
 };
-#[cfg(any(feature = "guest-x86_64", feature = "guest-aarch64"))]
-use bifrost_ir::InstructionLifter;
 #[cfg(feature = "interp")]
 use bifrost_ir::VerifiedIrFunction;
 pub use bifrost_ir::{FrontendError, GuestFrontend};
-use bifrost_ir::{
-    HelperFailure, IrFunction, MAX_BLOCK_INSTRUCTIONS, NoHelpers, StateHelpers, VerifyError,
-};
+use bifrost_ir::{HelperFailure, IrFunction, MAX_BLOCK_INSTRUCTIONS, VerifyError};
 use std::fmt;
 
+mod builtin;
 mod cache;
 #[cfg(feature = "interp")]
 mod engine;
 #[cfg(feature = "jit-cranelift")]
 mod jit;
+#[cfg(feature = "guest-aarch64")]
+pub use builtin::Arm64Frontend;
+#[cfg(feature = "guest-x86_64")]
+pub use builtin::X86_64Frontend;
 pub use cache::CacheStats;
 #[cfg(feature = "interp")]
 pub use engine::Engine;
@@ -152,30 +157,34 @@ fn check_isa(expected: GuestIsa, thread: &GuestThread) -> Result<(), ExecutionEr
     }
 }
 
-/// Lifts at most `limit` guest instructions at `pc` with the supplied frontend, or with the
-/// built-in frontend for `isa`.
+/// Lifts at most `limit` guest instructions at `pc`.
 fn lift(
-    frontend: Option<&dyn GuestFrontend>,
-    isa: GuestIsa,
+    frontend: &dyn GuestFrontend,
     memory: &dyn GuestMemoryRead,
     pc: GuestAddress,
     limit: u32,
 ) -> Result<IrFunction, ExecutionError> {
-    if let Some(frontend) = frontend {
-        return frontend
-            .lift(memory, pc, limit)
-            .map_err(ExecutionError::Frontend);
-    }
-    match isa {
-        #[cfg(feature = "guest-x86_64")]
-        GuestIsa::X86_64 => bifrost_lifter_x86::X86Lifter
-            .lift_block_limited(memory, pc, &Default::default(), limit)
-            .map_err(ExecutionError::Lift),
-        #[cfg(feature = "guest-aarch64")]
-        GuestIsa::AArch64 => bifrost_lifter_arm64::Arm64Lifter
-            .lift_block_limited(memory, pc, &Default::default(), limit)
-            .map_err(ExecutionError::Arm64Lift),
-        _ => unreachable!("executor targets are validated at construction"),
+    frontend.lift(memory, pc, limit).map_err(execution_error)
+}
+
+/// The executor error for a frontend's lift failure. The built-in lifters' own errors keep
+/// their dedicated variants.
+fn execution_error(error: FrontendError) -> ExecutionError {
+    match error {
+        FrontendError::Other(other) => {
+            #[cfg(feature = "guest-x86_64")]
+            let other = match other.downcast::<bifrost_lifter_x86::LiftError>() {
+                Ok(error) => return ExecutionError::Lift(*error),
+                Err(other) => other,
+            };
+            #[cfg(feature = "guest-aarch64")]
+            let other = match other.downcast::<bifrost_lifter_arm64::LiftError>() {
+                Ok(error) => return ExecutionError::Arm64Lift(*error),
+                Err(other) => other,
+            };
+            ExecutionError::Frontend(FrontendError::Other(other))
+        }
+        error => ExecutionError::Frontend(error),
     }
 }
 
@@ -183,13 +192,12 @@ fn lift(
 /// deadline after each instruction, because compiled code cannot otherwise stop inside it.
 #[cfg(feature = "jit-cranelift")]
 fn lift_block(
-    frontend: Option<&dyn GuestFrontend>,
-    isa: GuestIsa,
+    frontend: &dyn GuestFrontend,
     memory: &dyn GuestMemoryRead,
     pc: GuestAddress,
     limit: u32,
 ) -> Result<IrFunction, ExecutionError> {
-    let mut function = confined_block(frontend, isa, memory, pc, limit)?;
+    let mut function = confined_block(frontend, memory, pc, limit)?;
     if let Some(counter) = cycle_counter(frontend) {
         insert_deadline_checks(&mut function, counter);
     }
@@ -198,9 +206,10 @@ fn lift_block(
 }
 
 /// The frontend layout's cycle counter register, if it has one.
-fn cycle_counter(frontend: Option<&dyn GuestFrontend>) -> Option<u16> {
+fn cycle_counter(frontend: &dyn GuestFrontend) -> Option<u16> {
     frontend
-        .and_then(|frontend| frontend.target().register_layout())
+        .target()
+        .register_layout()
         .and_then(bifrost_core::RegisterLayout::cycle_counter)
 }
 
@@ -273,13 +282,12 @@ fn insert_deadline_checks(function: &mut IrFunction, counter: u16) {
 /// its first instruction that writes memory, so a store cannot change an instruction that the
 /// block has already lifted. The next block entry then checks the page generations again.
 fn confined_block(
-    frontend: Option<&dyn GuestFrontend>,
-    isa: GuestIsa,
+    frontend: &dyn GuestFrontend,
     memory: &dyn GuestMemoryRead,
     pc: GuestAddress,
     limit: u32,
 ) -> Result<IrFunction, ExecutionError> {
-    let function = lift(frontend, isa, memory, pc, limit)?;
+    let function = lift(frontend, memory, pc, limit)?;
     let Some(block) = function.blocks.first() else {
         return Ok(function);
     };
@@ -306,7 +314,7 @@ fn confined_block(
     };
     let pcs: Vec<_> = block.instruction_pcs().collect();
     match pcs.iter().position(|&pc| pc == write_pc) {
-        Some(index) if index + 1 < pcs.len() => lift(frontend, isa, memory, pc, index as u32 + 1),
+        Some(index) if index + 1 < pcs.len() => lift(frontend, memory, pc, index as u32 + 1),
         _ => Ok(function),
     }
 }
@@ -323,18 +331,6 @@ fn writes_memory(op: &bifrost_ir::Op) -> bool {
             | Op::AtomicAdd { .. }
             | Op::AtomicBitUpdate { .. }
     )
-}
-
-/// The helpers that the selected frontend emits.
-fn helpers(frontend: Option<&dyn GuestFrontend>, isa: GuestIsa) -> &dyn StateHelpers {
-    if let Some(frontend) = frontend {
-        return frontend.helpers();
-    }
-    match isa {
-        #[cfg(feature = "guest-aarch64")]
-        GuestIsa::AArch64 => &bifrost_lifter_arm64::Arm64Helpers,
-        _ => &NoHelpers,
-    }
 }
 
 /// Translates a frontend service request into its typed exit.
@@ -479,7 +475,7 @@ fn deadline_reached(thread: &GuestThread, counter: Option<u16>, deadline: u64) -
 }
 
 /// The cycle counter register for timed runs.
-fn cycle_source(frontend: Option<&dyn GuestFrontend>) -> Result<u16, ExecutionError> {
+fn cycle_source(frontend: &dyn GuestFrontend) -> Result<u16, ExecutionError> {
     cycle_counter(frontend).ok_or(ExecutionError::CyclesUnavailable)
 }
 
@@ -610,7 +606,7 @@ impl InterpreterState {
 #[cfg(feature = "interp")]
 pub struct RawInterpreter<'a> {
     isa: GuestIsa,
-    frontend: Option<&'a dyn GuestFrontend>,
+    frontend: &'a dyn GuestFrontend,
     memory: &'a mut dyn GuestMemory,
     trace: &'a mut dyn TraceSink,
     cache: cache::BlockCache<VerifiedIrFunction>,
@@ -649,7 +645,7 @@ impl<'a> RawInterpreter<'a> {
     ) -> Self {
         Self {
             isa,
-            frontend: None,
+            frontend: builtin::frontend(isa),
             memory,
             trace,
             cache: cache::BlockCache::new(DEFAULT_INTERPRETER_CACHE_CAPACITY),
@@ -667,7 +663,7 @@ impl<'a> RawInterpreter<'a> {
     ) -> Self {
         Self {
             isa: frontend.target().isa(),
-            frontend: Some(frontend),
+            frontend,
             memory,
             trace,
             cache: cache::BlockCache::new(DEFAULT_INTERPRETER_CACHE_CAPACITY),
@@ -727,7 +723,7 @@ impl<'a> RawInterpreter<'a> {
     pub fn detach(self) -> InterpreterState {
         InterpreterState {
             isa: self.isa,
-            key: self.frontend.map_or(0, GuestFrontend::translation_key),
+            key: self.frontend.translation_key(),
             cache: self.cache,
             retired: self.retired,
         }
@@ -769,7 +765,6 @@ impl<'a> RawInterpreter<'a> {
         interpret_block(
             &mut self.cache,
             self.frontend,
-            self.isa,
             &mut *self.memory,
             &mut *self.trace,
             thread,
@@ -784,12 +779,9 @@ impl<'a> RawInterpreter<'a> {
 /// and returns the exit, the instructions that completed and, for a block that ended before
 /// its lift limit, its length.
 #[cfg(feature = "interp")]
-// Shared by the interpreter and the JIT's cold tier, which own these fields separately.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn interpret_block(
     cache: &mut cache::BlockCache<VerifiedIrFunction>,
-    frontend: Option<&dyn GuestFrontend>,
-    isa: GuestIsa,
+    frontend: &dyn GuestFrontend,
     memory: &mut dyn GuestMemory,
     trace: &mut dyn TraceSink,
     thread: &mut GuestThread,
@@ -798,6 +790,7 @@ pub(crate) fn interpret_block(
 ) -> Result<(ExitReason, u64, Option<u32>), ExecutionError> {
     use bifrost_interpreter::{Interpreter, InterpreterError, StepOutcome};
 
+    let isa = frontend.target().isa();
     let pc = thread.cpu.pc();
     let limit = limit.max(1);
     let lift_limit = block_limit(limit);
@@ -811,7 +804,7 @@ pub(crate) fn interpret_block(
         }
         None => {
             // The interpreter checks deadlines itself between instructions.
-            let function = match confined_block(frontend, isa, &*memory, pc, lift_limit) {
+            let function = match confined_block(frontend, &*memory, pc, lift_limit) {
                 Ok(mut function) => {
                     bifrost_ir::optimize(&mut function);
                     function
@@ -836,7 +829,7 @@ pub(crate) fn interpret_block(
             }
         }
     };
-    let mut interpreter = Interpreter::with_helpers(function, &[], helpers(frontend, isa))
+    let mut interpreter = Interpreter::with_helpers(function, &[], frontend.helpers())
         .map_err(ExecutionError::Interpreter)?;
     interpreter.set_deadline(*deadline);
     let counter = cycle_counter(frontend);

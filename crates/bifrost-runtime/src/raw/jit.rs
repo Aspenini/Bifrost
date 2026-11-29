@@ -1,7 +1,7 @@
 use super::cache::BlockCache;
 use super::{
     CacheStats, ExecutionError, GuestFrontend, block_limit, check_isa, cycle_source, helper_error,
-    helpers, lift_block, report_lift_failure, run_blocks, run_timed, service_exit, validate,
+    lift_block, report_lift_failure, run_blocks, run_timed, service_exit, validate,
 };
 use bifrost_codegen::{CodegenBackend, CodegenOptions};
 use bifrost_codegen_clif::{BlockExit, Compiler, MachineCode, PublishedBlock};
@@ -80,7 +80,7 @@ impl<M: JitMemoryManager> JitState<M> {
 /// its own [`GuestMemory`], such as a machine's memory map with devices.
 pub struct RawJit<'a, M: JitMemoryManager, G: GuestMemory = AddressSpace> {
     isa: GuestIsa,
-    frontend: Option<&'a dyn GuestFrontend>,
+    frontend: &'a dyn GuestFrontend,
     compiler: Compiler,
     memory: &'a mut G,
     trace: &'a mut dyn TraceSink,
@@ -123,10 +123,21 @@ impl<'a, M: JitMemoryManager, G: GuestMemory> RawJit<'a, M, G> {
         trace: &'a mut dyn TraceSink,
         manager: M,
     ) -> Result<Self, ExecutionError> {
+        Self::with_frontend(super::builtin::frontend(isa), memory, trace, manager)
+    }
+
+    /// Compiles the architecture that `frontend` lifts. Blocks the backend cannot lower fail
+    /// with a compile error rather than running another way.
+    pub fn with_frontend(
+        frontend: &'a dyn GuestFrontend,
+        memory: &'a mut G,
+        trace: &'a mut dyn TraceSink,
+        manager: M,
+    ) -> Result<Self, ExecutionError> {
         let cache_owner = memory.identity();
         Ok(Self {
-            isa,
-            frontend: None,
+            isa: frontend.target().isa(),
+            frontend,
             compiler: Compiler::new().map_err(ExecutionError::Compile)?,
             memory,
             trace,
@@ -138,19 +149,6 @@ impl<'a, M: JitMemoryManager, G: GuestMemory> RawJit<'a, M, G> {
             tiering: None,
             deadline: u64::MAX,
         })
-    }
-
-    /// Compiles the architecture that `frontend` lifts. Blocks the backend cannot lower fail
-    /// with a compile error rather than running another way.
-    pub fn with_frontend(
-        frontend: &'a dyn GuestFrontend,
-        memory: &'a mut G,
-        trace: &'a mut dyn TraceSink,
-        manager: M,
-    ) -> Result<Self, ExecutionError> {
-        let mut jit = Self::for_isa(frontend.target().isa(), memory, trace, manager)?;
-        jit.frontend = Some(frontend);
-        Ok(jit)
     }
 
     pub fn memory_mut(&mut self) -> &mut G {
@@ -216,7 +214,7 @@ impl<'a, M: JitMemoryManager, G: GuestMemory> RawJit<'a, M, G> {
     pub fn detach(self) -> JitState<M> {
         JitState {
             isa: self.isa,
-            key: self.frontend.map_or(0, GuestFrontend::translation_key),
+            key: self.frontend.translation_key(),
             compiler: self.compiler,
             manager: self.manager,
             cache: self.cache,
@@ -247,7 +245,7 @@ impl<'a, M: JitMemoryManager, G: GuestMemory> RawJit<'a, M, G> {
         }
         Self {
             isa: frontend.target().isa(),
-            frontend: Some(frontend),
+            frontend,
             compiler: state.compiler,
             memory,
             trace,
@@ -331,7 +329,7 @@ impl<'a, M: JitMemoryManager, G: GuestMemory> RawJit<'a, M, G> {
         let result = published.run_with_deadline(
             thread,
             self.memory,
-            helpers(self.frontend, self.isa),
+            self.frontend.helpers(),
             &mut self.deadline,
         );
         let pcs = published.guest_pcs();
@@ -391,7 +389,6 @@ impl<'a, M: JitMemoryManager, G: GuestMemory> RawJit<'a, M, G> {
         let (exit, executed, complete) = super::interpret_block(
             &mut tiering.cold,
             self.frontend,
-            self.isa,
             &mut *self.memory,
             &mut *self.trace,
             thread,
@@ -433,7 +430,7 @@ impl<'a, M: JitMemoryManager, G: GuestMemory> RawJit<'a, M, G> {
     }
 
     fn compile(&mut self, pc: GuestAddress, limit: u32) -> Result<MachineCode, ExecutionError> {
-        let function = lift_block(self.frontend, self.isa, &*self.memory, pc, limit)?;
+        let function = lift_block(self.frontend, &*self.memory, pc, limit)?;
         let verified = function.verify().map_err(ExecutionError::Verify)?;
         let block = verified
             .blocks()

@@ -61,6 +61,8 @@ impl Trace {
 
 struct Run {
     exits: Vec<Result<ExitReason, ExecutionError>>,
+    // Only the AArch64 tests check translation counts.
+    #[cfg_attr(not(feature = "guest-aarch64"), allow(dead_code))]
     stats: CacheStats,
     trace: Trace,
 }
