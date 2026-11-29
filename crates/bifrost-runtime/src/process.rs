@@ -539,7 +539,9 @@ fn execute(
 ) -> Result<u32, RunError> {
     let target = bare_target();
     let mut engine = match mode {
-        ExecMode::Interpreter => Engine::Interpreter(RawInterpreter::new(&target, memory, trace)?),
+        ExecMode::Interpreter => {
+            Engine::Interpreter(Box::new(RawInterpreter::new(&target, memory, trace)?))
+        }
         #[cfg(all(
             feature = "jit-cranelift",
             any(target_arch = "x86_64", target_arch = "aarch64"),
@@ -617,7 +619,7 @@ fn step_thread(
 }
 
 enum Engine<'a> {
-    Interpreter(RawInterpreter<'a>),
+    Interpreter(Box<RawInterpreter<'a>>),
     #[cfg(all(
         feature = "jit-cranelift",
         any(target_arch = "x86_64", target_arch = "aarch64"),
