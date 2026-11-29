@@ -1,5 +1,8 @@
 use bifrost_core::{CpuState, GuestAddress};
-use bifrost_ir::{Arm64Reg, IntOp, IntPredicate, Register, ShiftCount, ShiftOp, Type, X86Reg};
+use bifrost_ir::{
+    Arm64Reg, IntOp, IntPredicate, Register, ShiftCount, ShiftOp, Type, X86Reg, eval,
+};
+use eval::mask;
 
 #[derive(Clone, Copy)]
 pub(crate) struct Value {
@@ -40,76 +43,20 @@ impl Value {
     }
 
     pub(crate) fn integer(self, op: IntOp, rhs: Self) -> Self {
-        let lhs = self.bits;
-        let rhs = rhs.bits;
-        let result = match op {
-            IntOp::Add => lhs.wrapping_add(rhs),
-            IntOp::Sub => lhs.wrapping_sub(rhs),
-            IntOp::Mul => lhs.wrapping_mul(rhs),
-            IntOp::MulHighUnsigned => (lhs * rhs) >> 64,
-            IntOp::MulHighSigned => {
-                let lhs = i128::from(lhs as i64);
-                let rhs = i128::from(rhs as i64);
-                ((lhs * rhs) >> 64) as u128
-            }
-            IntOp::DivUnsigned => lhs.checked_div(rhs).unwrap_or(0),
-            IntOp::DivSigned => {
-                let lhs = lhs as i64;
-                let rhs = rhs as i64;
-                if rhs == 0 {
-                    0
-                } else {
-                    lhs.wrapping_div(rhs) as u128
-                }
-            }
-            IntOp::And => lhs & rhs,
-            IntOp::Or => lhs | rhs,
-            IntOp::Xor => lhs ^ rhs,
-        };
-        Self::new(self.ty, result)
+        Self::new(self.ty, eval::integer(self.ty, op, self.bits, rhs.bits))
     }
 
     pub(crate) fn compare(self, predicate: IntPredicate, rhs: Self) -> Self {
-        let matches = match predicate {
-            IntPredicate::Eq => self.bits == rhs.bits,
-            IntPredicate::Ne => self.bits != rhs.bits,
-            IntPredicate::SignedLt => self.signed() < rhs.signed(),
-            IntPredicate::SignedLe => self.signed() <= rhs.signed(),
-            IntPredicate::UnsignedLt => self.bits < rhs.bits,
-            IntPredicate::UnsignedLe => self.bits <= rhs.bits,
-        };
-        Self::new(Type::I1, u128::from(matches))
+        let holds = eval::compare(self.ty, predicate, self.bits, rhs.bits);
+        Self::new(Type::I1, u128::from(holds))
     }
 
     pub(crate) fn shift(self, op: ShiftOp, count: u128, rule: ShiftCount) -> Self {
-        let width = self.ty.bit_width();
-        let count = match rule {
-            ShiftCount::Mask5 => (count & 31) as u32,
-            ShiftCount::Mask6 => (count & 63) as u32,
-            ShiftCount::ModuloWidth => (count % u128::from(width)) as u32,
-        };
-        let bits = match op {
-            ShiftOp::Left if count < width => self.bits << count,
-            ShiftOp::LogicalRight if count < width => self.bits >> count,
-            ShiftOp::Left | ShiftOp::LogicalRight => 0,
-            ShiftOp::ArithmeticRight => (self.signed() >> count.min(width - 1)) as u128,
-            ShiftOp::RotateLeft => self.rotate_left(count % width),
-            ShiftOp::RotateRight => self.rotate_left((width - count % width) % width),
-        };
-        Self::new(self.ty, bits)
+        Self::new(self.ty, eval::shift(self.ty, op, self.bits, count, rule))
     }
 
     fn signed(self) -> i128 {
-        let shift = 128 - self.ty.bit_width();
-        ((self.bits << shift) as i128) >> shift
-    }
-
-    fn rotate_left(self, count: u32) -> u128 {
-        if count == 0 {
-            self.bits
-        } else {
-            (self.bits << count) | (self.bits >> (self.ty.bit_width() - count))
-        }
+        eval::signed(self.ty, self.bits)
     }
 
     pub(crate) fn read(cpu: &CpuState, register: Register) -> Self {
@@ -176,8 +123,4 @@ impl Value {
             _ => unreachable!("verified register for the running ISA"),
         }
     }
-}
-
-const fn mask(width: u32) -> u128 {
-    u128::MAX >> (128 - width)
 }

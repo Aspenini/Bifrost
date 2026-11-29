@@ -2,8 +2,10 @@
 
 mod block;
 mod build;
+pub mod eval;
 mod frontend;
 mod helper;
+mod optimize;
 mod remap;
 mod verify;
 
@@ -15,6 +17,7 @@ pub use block::{BlockBuildError, BlockBuilder};
 pub use build::{InstructionBuilder, lift_straight_line};
 pub use frontend::{FrontendError, GuestFrontend};
 pub use helper::{HelperFailure, HelperId, NoHelpers, StateHelpers};
+pub use optimize::optimize;
 use std::fmt;
 pub use verify::{VerifiedIrBlock, VerifiedIrFunction, VerifyError, VerifyErrorKind};
 

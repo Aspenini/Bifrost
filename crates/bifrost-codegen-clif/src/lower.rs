@@ -98,6 +98,11 @@ pub(crate) fn into_function(
         guards: BTreeMap::new(),
         pc: block.span.start,
         layout,
+        registers: BTreeMap::new(),
+        cycle_offset: layout
+            .and_then(RegisterLayout::cycle_counter)
+            .filter(|&index| index < CUSTOM_FRAME_REGISTERS)
+            .map(|index| i32::from(index) * 8),
     };
     for instruction in &block.instructions {
         lowering.at(block.span.start, instruction.pc);
@@ -108,6 +113,13 @@ pub(crate) fn into_function(
     lowering.builder.seal_all_blocks();
     lowering.builder.finalize(isa.frontend_config());
     Ok(())
+}
+
+/// A scalar register's current value, and whether the frame still holds an older one.
+#[derive(Clone, Copy)]
+struct Cached {
+    value: Value,
+    dirty: bool,
 }
 
 /// Scalar values use I64 with unused upper bits cleared. Vectors use I64X2.
@@ -127,6 +139,12 @@ struct Lowering<'a> {
     guards: BTreeMap<ValueId, Value>,
     pc: GuestAddress,
     layout: Option<&'a RegisterLayout>,
+    /// Scalar registers by frame offset. Register writes stay in SSA values and reach the
+    /// frame only when something outside the block can observe it: on every return, before
+    /// a state helper, and, for the cycle counter, before a memory access, which is timed
+    /// from the frame.
+    registers: BTreeMap<i32, Cached>,
+    cycle_offset: Option<i32>,
 }
 
 impl Lowering<'_> {
@@ -150,7 +168,10 @@ impl Lowering<'_> {
             Op::Helper { helper, data } => {
                 let data = self.immediate(data as i64);
                 let pc = self.immediate(self.pc.0 as i64);
+                // Helpers read the whole frame and may write any register.
+                self.flush(None);
                 let status = self.call_helper(data, pc, STATE_HELPER | u32::from(helper.0));
+                self.registers.clear();
                 self.check_status(status);
                 return Ok(());
             }
@@ -410,12 +431,15 @@ impl Lowering<'_> {
                     return Ok(());
                 }
                 let (offset, width) = self.register_layout(register)?;
-                let value = self.builder.ins().load(
-                    types::I64,
-                    MemFlagsData::trusted(),
-                    self.frame,
-                    offset,
-                );
+                let value = match self.registers.get(&offset) {
+                    Some(cached) => cached.value,
+                    None => {
+                        let value = self.load(offset);
+                        let dirty = false;
+                        self.registers.insert(offset, Cached { value, dirty });
+                        value
+                    }
+                };
                 (out, value, width)
             }
             Op::WriteRegister { register, value } => {
@@ -425,7 +449,12 @@ impl Lowering<'_> {
                     return Ok(());
                 }
                 let (offset, _) = self.register_layout(register)?;
-                self.store(offset, self.values[&value].value);
+                let mut value = self.values[&value].value;
+                // Custom registers keep only their declared bits, as the thread state does.
+                if let Some(bits) = self.declared_bits(register) {
+                    value = self.mask(value, bits);
+                }
+                self.registers.insert(offset, Cached { value, dirty: true });
                 return Ok(());
             }
             Op::Guard { out, address, .. } => {
@@ -624,6 +653,10 @@ impl Lowering<'_> {
         let mut options = u32::from(width) | (u32::from(layout.alignment) << 8);
         options |= u32::from(layout.endian == Endian::Big) << 16;
         options |= flags;
+        // The access is timed from the frame's cycle counter.
+        if let Some(offset) = self.cycle_offset {
+            self.flush(Some(offset));
+        }
         let status = self.call_helper(self.guards[&guard], value, options);
         self.check_status(status);
         Ok(())
@@ -741,6 +774,18 @@ impl Lowering<'_> {
         }
     }
 
+    /// The declared width of a custom register narrower than its IR type.
+    fn declared_bits(&self, register: Register) -> Option<u32> {
+        let Register::Custom(index) = register else {
+            return None;
+        };
+        let spec = self.layout?.get(index)?;
+        let bits = u32::from(spec.bits);
+        (spec.kind == RegisterKind::Integer
+            && bits < bifrost_ir::custom_register_type(spec).bit_width())
+        .then_some(bits)
+    }
+
     fn load(&mut self, offset: i32) -> Value {
         self.builder
             .ins()
@@ -770,7 +815,34 @@ impl Lowering<'_> {
             .store(MemFlagsData::trusted(), value, self.frame, offset);
     }
 
+    /// Stores dirty registers to the frame, or only the one at `only`, and marks them clean.
+    fn flush(&mut self, only: Option<i32>) {
+        let dirty: Vec<(i32, Value)> = self
+            .registers
+            .iter_mut()
+            .filter(|(offset, cached)| cached.dirty && only.is_none_or(|only| **offset == only))
+            .map(|(&offset, cached)| {
+                cached.dirty = false;
+                (offset, cached.value)
+            })
+            .collect();
+        for (offset, value) in dirty {
+            self.store(offset, value);
+        }
+    }
+
+    /// Returns `code` after storing every dirty register. The registers stay dirty, because
+    /// a return ends only the current branch; the block's main path continues past it.
     fn status(&mut self, code: i64) {
+        let dirty: Vec<(i32, Value)> = self
+            .registers
+            .iter()
+            .filter(|(_, cached)| cached.dirty)
+            .map(|(&offset, cached)| (offset, cached.value))
+            .collect();
+        for (offset, value) in dirty {
+            self.store(offset, value);
+        }
         let status = self.builder.ins().iconst(types::I32, code);
         self.builder.ins().return_(&[status]);
     }

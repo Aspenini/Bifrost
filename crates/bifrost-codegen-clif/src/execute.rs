@@ -425,7 +425,7 @@ unsafe extern "C" fn run_helper(
     }
     let call = catch_unwind(AssertUnwindSafe(|| {
         if let Some(slot) = context.cycle_slot {
-            // Compiled code stores register writes to the frame as they happen.
+            // Compiled code stores the cycle counter to the frame before each access.
             context.memory.set_time(frame.general[slot]);
         }
         let value = u128::from(value) | (u128::from(frame.helper_high) << 64);

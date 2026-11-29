@@ -179,11 +179,8 @@ fn lift(
     }
 }
 
-/// Lifts a block for execution. When any page of the block is writable, the block ends after
-/// its first instruction that writes memory, so a store cannot change an instruction that the
-/// block has already lifted. The next block entry then checks the page generations again.
-/// Lifts a block for compilation: with a cycle counter, the block checks the deadline after
-/// each instruction, because compiled code cannot otherwise stop inside a block.
+/// Lifts and optimizes a block for compilation. With a cycle counter, the block checks the
+/// deadline after each instruction, because compiled code cannot otherwise stop inside it.
 #[cfg(feature = "jit-cranelift")]
 fn lift_block(
     frontend: Option<&dyn GuestFrontend>,
@@ -196,6 +193,7 @@ fn lift_block(
     if let Some(counter) = cycle_counter(frontend) {
         insert_deadline_checks(&mut function, counter);
     }
+    bifrost_ir::optimize(&mut function);
     Ok(function)
 }
 
@@ -814,7 +812,10 @@ pub(crate) fn interpret_block(
         None => {
             // The interpreter checks deadlines itself between instructions.
             let function = match confined_block(frontend, isa, &*memory, pc, lift_limit) {
-                Ok(function) => function,
+                Ok(mut function) => {
+                    bifrost_ir::optimize(&mut function);
+                    function
+                }
                 Err(error) => {
                     return report_lift_failure(trace, thread, error)
                         .map(|(exit, executed)| (exit, executed, None));
