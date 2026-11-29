@@ -24,7 +24,7 @@ mod cache;
 mod jit;
 pub use cache::CacheStats;
 #[cfg(feature = "jit-cranelift")]
-pub use jit::RawJit;
+pub use jit::{JitState, RawJit};
 
 #[cfg(all(
     feature = "jit-cranelift",
@@ -426,6 +426,26 @@ const DEFAULT_INTERPRETER_CACHE_CAPACITY: usize = 1024;
 ///
 /// Verified blocks are reused while the guest memory reports unchanged code pages through
 /// [`GuestMemoryRead::code_page`]. Other memory implementations translate on every visit.
+/// A detached interpreter's translations and counters. See [`RawInterpreter::detach`].
+#[cfg(feature = "interp")]
+pub struct InterpreterState {
+    isa: GuestIsa,
+    key: u64,
+    cache: cache::BlockCache<VerifiedIrFunction>,
+    retired: u64,
+}
+
+#[cfg(feature = "interp")]
+impl InterpreterState {
+    pub const fn retired_instructions(&self) -> u64 {
+        self.retired
+    }
+
+    pub fn cache_stats(&self) -> CacheStats {
+        self.cache.stats()
+    }
+}
+
 #[cfg(feature = "interp")]
 pub struct RawInterpreter<'a> {
     isa: GuestIsa,
@@ -505,6 +525,34 @@ impl<'a> RawInterpreter<'a> {
     /// by the difference across a run.
     pub const fn retired_instructions(&self) -> u64 {
         self.retired
+    }
+
+    /// Releases the memory and trace borrows and keeps the verified blocks and the retired
+    /// count, so an embedder that owns its memory can resume with [`RawInterpreter::attach`].
+    pub fn detach(self) -> InterpreterState {
+        InterpreterState {
+            isa: self.isa,
+            key: self.frontend.map_or(0, GuestFrontend::translation_key),
+            cache: self.cache,
+            retired: self.retired,
+        }
+    }
+
+    /// Resumes a detached interpreter over `memory`, which must be the memory it ran on.
+    /// Translations are kept only for the same architecture and
+    /// [`GuestFrontend::translation_key`]; page generations still guard every reuse.
+    pub fn attach(
+        state: InterpreterState,
+        frontend: &'a dyn GuestFrontend,
+        memory: &'a mut dyn GuestMemory,
+        trace: &'a mut dyn TraceSink,
+    ) -> Self {
+        let mut interpreter = Self::with_frontend(frontend, memory, trace);
+        if state.isa == interpreter.isa && state.key == frontend.translation_key() {
+            interpreter.cache = state.cache;
+        }
+        interpreter.retired = state.retired;
+        interpreter
     }
 
     /// Executes one guest instruction.

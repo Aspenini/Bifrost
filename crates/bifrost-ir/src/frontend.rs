@@ -24,6 +24,14 @@ pub trait GuestFrontend: Send + Sync {
     ) -> Result<IrFunction, FrontendError>;
 
     /// The helpers that `Op::Helper` instructions of the lifted IR call.
+    /// Identifies the translations this frontend produces, such as a fingerprint of its
+    /// resolved CPU configuration. Executors discard reattached translations whose key
+    /// differs, so frontends whose output depends on configuration return a distinct key per
+    /// configuration.
+    fn translation_key(&self) -> u64 {
+        0
+    }
+
     fn helpers(&self) -> &dyn StateHelpers {
         &NoHelpers
     }

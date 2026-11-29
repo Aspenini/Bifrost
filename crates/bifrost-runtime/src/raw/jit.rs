@@ -24,6 +24,27 @@ pub use bifrost_host_windows::jit::WindowsJitMemory as SystemJitMemory;
 const DEFAULT_CACHE_CAPACITY: usize = 256;
 
 /// A Cranelift executor for one caller-owned guest address space.
+/// A detached JIT's compiler, published blocks and counters. See [`RawJit::detach`].
+pub struct JitState<M: JitMemoryManager> {
+    isa: GuestIsa,
+    key: u64,
+    compiler: Compiler,
+    manager: M,
+    cache: BlockCache<PublishedBlock<M::Image>>,
+    cache_owner: AddressSpaceId,
+    retired: u64,
+}
+
+impl<M: JitMemoryManager> JitState<M> {
+    pub const fn retired_instructions(&self) -> u64 {
+        self.retired
+    }
+
+    pub fn cache_stats(&self) -> CacheStats {
+        self.cache.stats()
+    }
+}
+
 pub struct RawJit<'a, M: JitMemoryManager> {
     isa: GuestIsa,
     frontend: Option<&'a dyn GuestFrontend>,
@@ -109,6 +130,47 @@ impl<'a, M: JitMemoryManager> RawJit<'a, M> {
     /// including those before a service or fault exit.
     pub const fn retired_instructions(&self) -> u64 {
         self.retired
+    }
+
+    /// Releases the memory and trace borrows and keeps the compiler, the published blocks and
+    /// the retired count, so an embedder that owns its memory can resume with
+    /// [`RawJit::attach`] without recompiling.
+    pub fn detach(self) -> JitState<M> {
+        JitState {
+            isa: self.isa,
+            key: self.frontend.map_or(0, GuestFrontend::translation_key),
+            compiler: self.compiler,
+            manager: self.manager,
+            cache: self.cache,
+            cache_owner: self.cache_owner,
+            retired: self.retired,
+        }
+    }
+
+    /// Resumes a detached JIT. Published blocks are kept only for the same architecture,
+    /// [`GuestFrontend::translation_key`] and address space; otherwise they are released.
+    pub fn attach(
+        state: JitState<M>,
+        frontend: &'a dyn GuestFrontend,
+        memory: &'a mut AddressSpace,
+        trace: &'a mut dyn TraceSink,
+    ) -> Self {
+        let mut cache = state.cache;
+        if state.isa != frontend.target().isa() || state.key != frontend.translation_key() {
+            cache.clear();
+        }
+        Self {
+            isa: frontend.target().isa(),
+            frontend: Some(frontend),
+            compiler: state.compiler,
+            memory,
+            trace,
+            manager: state.manager,
+            cache,
+            // A different address space is detected and cleared on the next run.
+            cache_owner: state.cache_owner,
+            retired: state.retired,
+        }
     }
 
     /// Executes one guest instruction.

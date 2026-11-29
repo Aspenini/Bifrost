@@ -311,3 +311,95 @@ fn executors_count_instructions_retired_before_service_exits() {
         assert_eq!(jit.retired_instructions(), 4);
     }
 }
+
+/// The accumulator with a different translation key, as a reconfigured frontend would have.
+struct Reconfigured(Accumulator);
+
+impl GuestFrontend for Reconfigured {
+    fn target(&self) -> &GuestTarget {
+        self.0.target()
+    }
+
+    fn lift(
+        &self,
+        memory: &dyn GuestMemoryRead,
+        pc: Addr,
+        max_instructions: u32,
+    ) -> Result<IrFunction, FrontendError> {
+        self.0.lift(memory, pc, max_instructions)
+    }
+
+    fn translation_key(&self) -> u64 {
+        7
+    }
+}
+
+/// Sets A to 5, adds 1, then requests service 2. Nothing writes memory, so translations
+/// stay valid between runs.
+fn plain_memory() -> AddressSpace {
+    let mut memory = AddressSpace::new(4096, 1).unwrap();
+    memory.map(CODE, 4096, Protection::ReadWrite).unwrap();
+    memory
+        .write(CODE, &[0x01, 0x05, 0x02, 0x01, 0xff, 0x02])
+        .unwrap();
+    memory
+        .protect(CODE, 4096, Protection::ReadWriteExecute)
+        .unwrap();
+    memory
+}
+
+#[test]
+fn detached_executors_resume_with_their_translations() {
+    let frontend = Accumulator::new();
+    let other = Reconfigured(Accumulator::new());
+    let budget = ExecutionBudget { instructions: 100 };
+    let mut memory = plain_memory();
+    let mut trace = ();
+    let mut guest = thread(&frontend);
+    let mut interpreter = RawInterpreter::with_frontend(&frontend, &mut memory, &mut trace);
+    interpreter.run(&mut guest, budget).unwrap();
+    let state = interpreter.detach();
+    let first = state.cache_stats();
+    assert_eq!(state.retired_instructions(), 2);
+    // The embedder can use its memory between runs.
+    let mut byte = [0; 1];
+    memory.read(CODE, &mut byte).unwrap();
+    let mut interpreter = RawInterpreter::attach(state, &frontend, &mut memory, &mut trace);
+    guest.cpu.set_pc(CODE);
+    interpreter.run(&mut guest, budget).unwrap();
+    let second = interpreter.cache_stats();
+    assert_eq!(second.misses, first.misses, "nothing is lifted again");
+    assert!(second.hits > first.hits);
+    assert_eq!(interpreter.retired_instructions(), 4);
+    // A frontend with another translation key starts from an empty cache.
+    let interpreter = RawInterpreter::attach(interpreter.detach(), &other, &mut memory, &mut trace);
+    assert_eq!(interpreter.cache_stats().resident, 0);
+
+    #[cfg(all(
+        feature = "jit-cranelift",
+        any(target_arch = "x86_64", target_arch = "aarch64"),
+        any(target_os = "linux", target_os = "windows")
+    ))]
+    {
+        use bifrost_runtime::raw::{RawJit, SystemJitMemory};
+        let mut memory = plain_memory();
+        let mut guest = thread(&frontend);
+        let mut jit =
+            RawJit::with_frontend(&frontend, &mut memory, &mut trace, SystemJitMemory).unwrap();
+        jit.run(&mut guest, budget).unwrap();
+        let state = jit.detach();
+        let first = state.cache_stats();
+        assert!(first.resident > 0);
+        let mut jit = RawJit::attach(state, &frontend, &mut memory, &mut trace);
+        guest.cpu.set_pc(CODE);
+        jit.run(&mut guest, budget).unwrap();
+        assert_eq!(
+            jit.cache_stats().misses,
+            first.misses,
+            "nothing is compiled again"
+        );
+        assert_eq!(registers(&guest).0, 6);
+        let jit = RawJit::attach(jit.detach(), &other, &mut memory, &mut trace);
+        assert_eq!(jit.cache_stats().resident, 0);
+    }
+}

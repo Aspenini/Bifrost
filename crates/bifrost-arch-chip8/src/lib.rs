@@ -667,6 +667,11 @@ impl GuestFrontend for Chip8 {
         &self.target
     }
 
+    /// Translations depend on the quirks, so they are keyed by the configuration.
+    fn translation_key(&self) -> u64 {
+        self.fingerprint
+    }
+
     fn lift(
         &self,
         memory: &dyn GuestMemoryRead,
