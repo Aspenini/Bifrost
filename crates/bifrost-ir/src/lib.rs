@@ -461,6 +461,18 @@ pub enum Op {
         helper: HelperId,
         data: u64,
     },
+    /// Ends the block when `condition` (`I1`) holds and continues at `target`
+    /// (`GuestAddress`). The instruction it belongs to retires; its later operations and the
+    /// block's later instructions do not run. Frontends use it for conditional effects, such
+    /// as a call that pushes only when taken, and runtimes for checks between instructions.
+    ExitIf {
+        condition: ValueId,
+        target: ValueId,
+    },
+    /// The cycle deadline of the current run as `I64`, or `u64::MAX` when the run has none.
+    Deadline {
+        out: ValueId,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

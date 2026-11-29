@@ -90,6 +90,8 @@ pub struct RawJit<'a, M: JitMemoryManager, G: GuestMemory = AddressSpace> {
     retired: u64,
     #[cfg(feature = "interp")]
     tiering: Option<Tiering>,
+    /// The deadline of the current run, or `u64::MAX` for untimed runs.
+    deadline: u64,
 }
 
 impl<'a, M: JitMemoryManager, G: GuestMemory> RawJit<'a, M, G> {
@@ -134,6 +136,7 @@ impl<'a, M: JitMemoryManager, G: GuestMemory> RawJit<'a, M, G> {
             retired: 0,
             #[cfg(feature = "interp")]
             tiering: None,
+            deadline: u64::MAX,
         })
     }
 
@@ -187,11 +190,22 @@ impl<'a, M: JitMemoryManager, G: GuestMemory> RawJit<'a, M, G> {
         budget: ExecutionBudget,
         deadline: u64,
     ) -> Result<ExitReason, ExecutionError> {
-        let source = cycle_source(self.frontend)?;
+        let counter = cycle_source(self.frontend)?;
         let isa = self.isa;
-        let (exit, retired) = run_timed(isa, thread, budget, deadline, source, |thread, limit| {
-            self.run_block(thread, limit)
-        })?;
+        self.deadline = deadline;
+        let result = run_timed(
+            isa,
+            thread,
+            budget,
+            counter,
+            |thread, limit| {
+                let (exit, executed) = self.run_block(thread, limit)?;
+                Ok((exit, executed, self.deadline))
+            },
+            deadline,
+        );
+        self.deadline = u64::MAX;
+        let (exit, retired) = result?;
         self.retired = self.retired.saturating_add(retired);
         Ok(exit)
     }
@@ -244,6 +258,7 @@ impl<'a, M: JitMemoryManager, G: GuestMemory> RawJit<'a, M, G> {
             retired: state.retired,
             #[cfg(feature = "interp")]
             tiering,
+            deadline: u64::MAX,
         }
     }
 
@@ -313,8 +328,12 @@ impl<'a, M: JitMemoryManager, G: GuestMemory> RawJit<'a, M, G> {
                 }
             }
         };
-        let result =
-            published.run_with_helpers(thread, self.memory, helpers(self.frontend, self.isa));
+        let result = published.run_with_deadline(
+            thread,
+            self.memory,
+            helpers(self.frontend, self.isa),
+            &mut self.deadline,
+        );
         let pcs = published.guest_pcs();
         // Record one step for each guest instruction up to and including `last`.
         let mut record = |last: Option<GuestAddress>| {
@@ -342,6 +361,11 @@ impl<'a, M: JitMemoryManager, G: GuestMemory> RawJit<'a, M, G> {
             Ok(BlockExit::Service { pc, code, data }) => {
                 let executed = record(Some(pc)) - 1;
                 Ok((service_exit(self.isa, pc, code, data), executed))
+            }
+            Ok(BlockExit::SideExit { pc, next }) => {
+                // The instruction that left the block retired.
+                let executed = record(Some(pc));
+                Ok((ExitReason::Dispatch(next), executed))
             }
             Ok(_) => Err(ExecutionError::UnexpectedIrExit),
             Err(error @ bifrost_codegen_clif::ExecutionError::Helper { pc, failure }) => {
@@ -372,6 +396,7 @@ impl<'a, M: JitMemoryManager, G: GuestMemory> RawJit<'a, M, G> {
             &mut *self.trace,
             thread,
             limit,
+            &mut self.deadline,
         )?;
         // Only a complete block that fits the run can replace interpretation.
         let Some(length) = complete.filter(|&length| u64::from(length) <= limit.max(1)) else {

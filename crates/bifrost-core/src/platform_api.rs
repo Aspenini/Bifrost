@@ -69,6 +69,14 @@ pub trait GuestMemory: GuestMemoryRead {
     /// time. Instruction fetches are not timed. The default ignores the time.
     fn set_time(&mut self, _cycles: u64) {}
 
+    /// Asks the executor to stop at the first instruction boundary at or after the returned
+    /// cycle, for example because a write just made an interrupt pending. Executors poll this
+    /// after each guest data access, and a request only ever brings the deadline closer. The
+    /// default asks for nothing.
+    fn take_deadline_request(&mut self) -> Option<u64> {
+        None
+    }
+
     fn write(&mut self, address: GuestAddress, bytes: &[u8]) -> Result<(), MemoryError>;
 
     /// Checks an entire span for writing without changing guest bytes or page generations.

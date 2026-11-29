@@ -28,6 +28,7 @@ pub(crate) const HELPER_VECTORS: i32 = 40 * 8;
 pub(crate) const FPCR: i32 = 44 * 8;
 pub(crate) const FPSR: i32 = 45 * 8;
 pub(crate) const FAULT_PC: i32 = 46 * 8;
+pub(crate) const DEADLINE: i32 = 47 * 8;
 pub(crate) const DISPATCH: i64 = 0;
 pub(crate) const NONCANONICAL: i64 = 1;
 pub(crate) const ILLEGAL: i64 = 2;
@@ -36,6 +37,8 @@ pub(crate) const HELPER_FAILED: i64 = 4;
 pub(crate) const ALIGNMENT_READ: i64 = 5;
 pub(crate) const ALIGNMENT_WRITE: i64 = 6;
 pub(crate) const SERVICE: i64 = 7;
+/// An `Op::ExitIf` left the block; `FAULT_PC` holds the retiring instruction.
+pub(crate) const SIDE_EXIT: i64 = 8;
 pub(crate) const DIV_UNSIGNED: u32 = 1 << 18;
 pub(crate) const DIV_SIGNED: u32 = 2 << 18;
 pub(crate) const MEMORY_WRITE: u32 = 1 << 17;
@@ -582,6 +585,19 @@ impl Lowering<'_> {
                     MemoryLayout::V128_PAIR_LE,
                     MEMORY_WRITE | MEMORY_VECTOR,
                 );
+            }
+            Op::Deadline { out } => (out, self.load(DEADLINE), 64),
+            Op::ExitIf { condition, target } => {
+                let condition = self.values[&condition].value;
+                let target = self.values[&target].value;
+                let exit = self.builder.create_block();
+                let next = self.builder.create_block();
+                self.builder.ins().brif(condition, exit, &[], next, &[]);
+                self.builder.switch_to_block(exit);
+                self.store(NEXT_PC, target);
+                self.fail(SIDE_EXIT);
+                self.builder.switch_to_block(next);
+                return Ok(());
             }
             _ => return Err(self.unsupported("IR operation")),
         };

@@ -9,12 +9,29 @@ use bifrost_core::{
 };
 use bifrost_executor::{ExecutionBudget, ExitReason};
 use bifrost_ir::{
-    BlockId, Edge, Exit, HelperFailure, IrBlock, NoHelpers, StateHelpers, Type, ValueId,
+    BlockId, Edge, Exit, HelperFailure, IrBlock, NoHelpers, Op, StateHelpers, Type, ValueId,
     VerifiedIrFunction,
 };
 use evaluate::EvalError;
 use std::{collections::BTreeMap, fmt};
 use value::Value;
+
+/// Whether `op` reads or writes guest data memory.
+fn accesses_memory(op: &Op) -> bool {
+    matches!(
+        op,
+        Op::Load { .. }
+            | Op::Store { .. }
+            | Op::LoadPair64 { .. }
+            | Op::LoadPair128 { .. }
+            | Op::StorePair64 { .. }
+            | Op::StorePair128 { .. }
+            | Op::CompareExchange { .. }
+            | Op::AtomicSwap { .. }
+            | Op::AtomicAdd { .. }
+            | Op::AtomicBitUpdate { .. }
+    )
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
@@ -112,6 +129,7 @@ pub struct Interpreter<'a> {
     offset: usize,
     locals: Locals,
     finished: bool,
+    deadline: u64,
 }
 
 impl<'a> Interpreter<'a> {
@@ -164,7 +182,18 @@ impl<'a> Interpreter<'a> {
             offset: 0,
             locals,
             finished: false,
+            deadline: u64::MAX,
         })
+    }
+
+    /// Sets the cycle deadline that `Op::Deadline` reads.
+    pub fn set_deadline(&mut self, deadline: u64) {
+        self.deadline = deadline;
+    }
+
+    /// The deadline, lowered by any requests the memory made during the run.
+    pub const fn deadline(&self) -> u64 {
+        self.deadline
     }
 
     /// The thread PC must agree with the next operation (or terminator) in this frame.
@@ -205,8 +234,34 @@ impl<'a> Interpreter<'a> {
             .get(self.offset)
             .filter(|inst| inst.pc == pc)
         {
-            match evaluate::instruction(inst.op, pc, thread, memory, self.helpers, &mut self.locals)
-            {
+            match inst.op {
+                Op::ExitIf { condition, target } => {
+                    self.offset += 1;
+                    if data(&self.locals, condition).bits != 0 {
+                        let target = GuestAddress(data(&self.locals, target).bits as u64);
+                        thread.cpu.set_pc(target);
+                        self.finished = true;
+                        return Ok(StepOutcome::Dispatch(target));
+                    }
+                    continue;
+                }
+                Op::Deadline { out } => {
+                    self.locals.insert(
+                        out,
+                        Local::Data(Value::new(Type::I64, u128::from(self.deadline))),
+                    );
+                    self.offset += 1;
+                    continue;
+                }
+                _ => {}
+            }
+            let accesses_memory = accesses_memory(&inst.op);
+            let result =
+                evaluate::instruction(inst.op, pc, thread, memory, self.helpers, &mut self.locals);
+            if accesses_memory && let Some(request) = memory.take_deadline_request() {
+                self.deadline = self.deadline.min(request);
+            }
+            match result {
                 Ok(()) => self.offset += 1,
                 Err(EvalError::Guest(fault)) => return Ok(self.fault(thread, trace, fault)),
                 Err(EvalError::Backend(error)) => {

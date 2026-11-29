@@ -1,6 +1,6 @@
 # ADR 0010 — Cycle-counted execution
 
-**Status** Accepted. Completes the cycle-counted level of [ADR 0006](0006-timing-and-memory-mapped-buses.md).
+**Status** Accepted. Completes the cycle-counted level of [ADR 0006](0006-timing-and-memory-mapped-buses.md). How runs reach deadlines is superseded by [ADR 0013](0013-side-exits-and-deadline-checks.md): blocks check the deadline between instructions, and `max_cycles_per_instruction` is no longer required.
 
 ## Context
 

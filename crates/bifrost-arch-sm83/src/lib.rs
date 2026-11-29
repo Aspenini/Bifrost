@@ -10,8 +10,7 @@
 //! interrupt master enable and the cycle counter. The low nibble of `F` always reads zero.
 //!
 //! **Memory.** Guest addresses are the 16-bit SM83 addresses. Conditional calls and returns
-//! that are not taken direct their stack access to [`SCRATCH`], just past the 16-bit space,
-//! so no guest-visible memory is touched; machines map a small read-write region there.
+//! that are not taken leave the block with a side exit before touching the stack.
 //!
 //! **Services.** `HALT`, `STOP`, `EI` and `RETI` end the run as [`Service`] exits because
 //! they interact with the machine's interrupt controller. [`return_from_interrupt`] and
@@ -51,9 +50,6 @@ pub const SP: u16 = 8;
 pub const IME: u16 = 9;
 /// T-cycles executed, the layout's cycle counter.
 pub const CYCLES: u16 = 10;
-
-/// Where conditional calls and returns that are not taken direct their stack access.
-pub const SCRATCH: u64 = 0x1_0000;
 
 /// Flag bits of `F`.
 pub const FLAG_Z: u8 = 0x80;
@@ -458,31 +454,20 @@ impl Lift {
         self.cast(address, Type::I64)
     }
 
-    /// Loads a byte. A `timed` access charges its M-cycle first.
-    fn load_at(&mut self, wide: ValueId, timed: bool) -> ValueId {
-        if timed {
-            self.before_access();
-        }
+    /// Loads a byte, charging the access's M-cycle first.
+    fn load(&mut self, address: ValueId) -> ValueId {
+        let wide = self.wide(address);
+        self.before_access();
         let address = self.ir.to_address(wide);
         self.ir.load(address, BYTE)
     }
 
-    fn store_at(&mut self, wide: ValueId, value: ValueId, timed: bool) {
-        if timed {
-            self.before_access();
-        }
-        let address = self.ir.to_address(wide);
-        self.ir.store(address, value, BYTE);
-    }
-
-    fn load(&mut self, address: ValueId) -> ValueId {
-        let wide = self.wide(address);
-        self.load_at(wide, true)
-    }
-
+    /// Stores a byte, charging the access's M-cycle first.
     fn store(&mut self, address: ValueId, value: ValueId) {
         let wide = self.wide(address);
-        self.store_at(wide, value, true);
+        self.before_access();
+        let address = self.ir.to_address(wide);
+        self.ir.store(address, value, BYTE);
     }
 
     /// The 8-bit operand `code`, where 6 reads `(HL)`.
@@ -521,21 +506,21 @@ impl Lift {
         }
     }
 
-    /// Selects the stack address when `taken`, and [`SCRATCH`] otherwise.
-    fn stack_address(&mut self, address: ValueId, taken: Option<ValueId>) -> ValueId {
-        let wide = self.wide(address);
-        match taken {
-            None => wide,
-            Some(taken) => {
-                let scratch = self.ir.constant(Type::I64, u128::from(SCRATCH));
-                self.ir.select(taken, wide, scratch)
-            }
-        }
+    /// Ends the instruction at `next` unless `condition` holds, after charging `cycles` in
+    /// total, as an untaken conditional branch does.
+    fn continue_if(&mut self, condition: ValueId, cycles: u64, next: u16) {
+        self.cost(cycles);
+        let no = self.ir.constant(Type::I1, 0);
+        let not_taken = self.eq(condition, no);
+        let next = self.ir.address(GuestAddress(u64::from(next)));
+        self.ir.op(bifrost_ir::Op::ExitIf {
+            condition: not_taken,
+            target: next,
+        });
     }
 
-    /// Pushes a 16-bit value, high byte first. When `taken` is false the stack pointer is
-    /// unchanged and the bytes go to [`SCRATCH`].
-    fn push(&mut self, value: ValueId, taken: Option<ValueId>) {
+    /// Pushes a 16-bit value, high byte first.
+    fn push(&mut self, value: ValueId) {
         let sp = self.get(SP);
         let one = self.k16(1);
         let two = self.k16(2);
@@ -547,38 +532,22 @@ impl Lift {
             .shift(ShiftOp::LogicalRight, value, eight, ShiftCount::ModuloWidth);
         let high = self.cast(high, Type::I8);
         let low = self.cast(value, Type::I8);
-        // Conditional pushes are untimed, so an untaken branch costs only its fetch.
-        let timed = taken.is_none();
-        let high_at = self.stack_address(high_at, taken);
-        self.store_at(high_at, high, timed);
-        let low_at = self.stack_address(low_at, taken);
-        self.store_at(low_at, low, timed);
+        self.store(high_at, high);
+        self.store(low_at, low);
         let moved = self.op(IntOp::Sub, sp, two);
-        let new_sp = match taken {
-            None => moved,
-            Some(taken) => self.ir.select(taken, moved, sp),
-        };
-        self.set(SP, new_sp);
+        self.set(SP, moved);
     }
 
-    /// Pops a 16-bit value. When `taken` is false the stack pointer is unchanged and the
-    /// bytes are read from [`SCRATCH`].
-    fn pop(&mut self, taken: Option<ValueId>) -> ValueId {
+    /// Pops a 16-bit value.
+    fn pop(&mut self) -> ValueId {
         let sp = self.get(SP);
         let one = self.k16(1);
         let two = self.k16(2);
         let high_at = self.op(IntOp::Add, sp, one);
-        let timed = taken.is_none();
-        let low_at = self.stack_address(sp, taken);
-        let low = self.load_at(low_at, timed);
-        let high_at = self.stack_address(high_at, taken);
-        let high = self.load_at(high_at, timed);
+        let low = self.load(sp);
+        let high = self.load(high_at);
         let moved = self.op(IntOp::Add, sp, two);
-        let new_sp = match taken {
-            None => moved,
-            Some(taken) => self.ir.select(taken, moved, sp),
-        };
-        self.set(SP, new_sp);
+        self.set(SP, moved);
         let high = self.cast(high, Type::I16);
         let low = self.cast(low, Type::I16);
         let eight = self.k16(8);
@@ -1024,20 +993,20 @@ impl Lift {
             // RET cc
             0xc0 | 0xc8 | 0xd0 | 0xd8 => {
                 let taken = self.condition(y);
-                self.cost_if(taken, 20, 8);
-                let target = self.pop(Some(taken));
-                let fall = self.k16(next);
-                let target = self.ir.select(taken, target, fall);
+                // The fetch and the condition check take 8 cycles either way.
+                self.continue_if(taken, 8, next);
+                let target = self.pop();
+                self.cost(20);
                 return Ok(self.jump_value(target));
             }
             0xc9 => {
-                let target = self.pop(None);
+                let target = self.pop();
                 self.cost(16);
                 return Ok(self.jump_value(target));
             }
             // POP r16
             0xc1 | 0xd1 | 0xe1 | 0xf1 => {
-                let value = self.pop(None);
+                let value = self.pop();
                 if opcode == 0xf1 {
                     let eight = self.k16(8);
                     let high =
@@ -1061,7 +1030,7 @@ impl Lift {
                 } else {
                     self.r16((opcode >> 4) & 3)
                 };
-                self.push(value, None);
+                self.push(value);
                 self.cost(16);
             }
             // JP cc, n16
@@ -1080,24 +1049,22 @@ impl Lift {
             // CALL cc, n16
             0xc4 | 0xcc | 0xd4 | 0xdc => {
                 let taken = self.condition(y);
-                self.cost_if(taken, 24, 12);
+                self.continue_if(taken, 12, next);
                 let ret = self.k16(next);
-                self.push(ret, Some(taken));
-                let target = self.k16(n16);
-                let fall = self.k16(next);
-                let target = self.ir.select(taken, target, fall);
-                return Ok(self.jump_value(target));
+                self.push(ret);
+                self.cost(24);
+                return Ok(self.jump_to(n16));
             }
             0xcd => {
                 let ret = self.k16(next);
-                self.push(ret, None);
+                self.push(ret);
                 self.cost(24);
                 return Ok(self.jump_to(n16));
             }
             // RST
             0xc7 | 0xcf | 0xd7 | 0xdf | 0xe7 | 0xef | 0xf7 | 0xff => {
                 let ret = self.k16(next);
-                self.push(ret, None);
+                self.push(ret);
                 self.cost(16);
                 return Ok(self.jump_to(u16::from(y) * 8));
             }

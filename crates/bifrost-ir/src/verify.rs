@@ -303,6 +303,12 @@ impl Values {
         };
         let (out, ty) = match op {
             Op::Fence | Op::Helper { .. } => return Ok(()),
+            Op::ExitIf { condition, target } => {
+                self.expect(condition, Type::I1)?;
+                self.expect(target, Type::GuestAddress)?;
+                return Ok(());
+            }
+            Op::Deadline { out } => (out, Type::I64),
             Op::RequireFeature(feature) => {
                 return if target.features().contains(feature) {
                     Ok(())

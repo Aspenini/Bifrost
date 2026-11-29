@@ -43,9 +43,13 @@ impl Timed {
             ],
             None,
         )
-        .unwrap()
-        .with_cycle_counter(1)
         .unwrap();
+        // Without a declared counter the executors cannot tell time.
+        let layout = if counts {
+            layout.with_cycle_counter(1).unwrap()
+        } else {
+            layout
+        };
         Self {
             target: GuestTarget::custom(TIMED, layout),
             counts,
@@ -548,4 +552,113 @@ fn translations_of_switched_banks_stay_cached() {
     // Each bank's block was lifted once; switching back found it again.
     let stats = interpreter.cache_stats();
     assert_eq!((stats.misses, stats.resident), (2, 2), "{stats:?}");
+}
+
+/// RAM that asks the executor to stop after any write to `0x2001`.
+struct Interrupting {
+    ram: AddressSpace,
+    now: u64,
+    request: Option<u64>,
+}
+
+impl GuestMemoryRead for Interrupting {
+    fn read(
+        &self,
+        address: Addr,
+        output: &mut [u8],
+    ) -> Result<(), bifrost_runtime::core::MemoryError> {
+        self.ram.read(address, output)
+    }
+
+    fn fetch(
+        &self,
+        address: Addr,
+        output: &mut [u8],
+    ) -> Result<(), bifrost_runtime::core::MemoryError> {
+        self.ram.fetch(address, output)
+    }
+
+    fn code_page(&self, address: Addr) -> Option<bifrost_runtime::core::CodePage> {
+        self.ram.code_page(address)
+    }
+}
+
+impl GuestMemory for Interrupting {
+    fn set_time(&mut self, cycles: u64) {
+        self.now = cycles;
+    }
+
+    fn take_deadline_request(&mut self) -> Option<u64> {
+        self.request.take()
+    }
+
+    fn write(
+        &mut self,
+        address: Addr,
+        bytes: &[u8],
+    ) -> Result<(), bifrost_runtime::core::MemoryError> {
+        if address == Addr(0x2001) {
+            self.request = Some(self.now);
+        }
+        self.ram.write(address, bytes)
+    }
+}
+
+#[test]
+fn memory_requests_stop_runs_after_the_requesting_instruction() {
+    use bifrost_runtime::{
+        core::{ExecutionPolicy, ExecutionStrategy},
+        raw::Engine,
+    };
+    // A += 1; store at $2000; store at $2001, which asks to stop; A += 1; A += 1; service.
+    let program = [
+        0x02, 0x01, 0x04, 0x00, 0x04, 0x01, 0x02, 0x01, 0x02, 0x01, 0xff, 0x01,
+    ];
+    let frontend = Timed::new(true);
+    let mut strategies = vec![ExecutionStrategy::Interpreter];
+    if cfg!(all(
+        feature = "jit-cranelift",
+        any(target_arch = "x86_64", target_arch = "aarch64"),
+        any(target_os = "linux", target_os = "windows")
+    )) {
+        strategies.push(ExecutionStrategy::Jit);
+    }
+    for strategy in strategies {
+        let mut ram = AddressSpace::new(4096, 2).unwrap();
+        ram.map(CODE, 0x2000, Protection::ReadWrite).unwrap();
+        ram.write(CODE, &program).unwrap();
+        ram.protect(CODE, 0x1000, Protection::ReadExecute).unwrap();
+        let mut memory = Interrupting {
+            ram,
+            now: 0,
+            request: None,
+        };
+        let mut engine =
+            Engine::new(&ExecutionPolicy::only(strategy), &frontend, &mut memory).unwrap();
+        // Run the program enough times for the JIT to compile its block.
+        for _ in 0..60 {
+            let mut guest = thread(&frontend);
+            let (exit, retired) = engine
+                .run(
+                    &frontend,
+                    &mut memory,
+                    &mut guest,
+                    ExecutionBudget { instructions: 100 },
+                    Some(1_000),
+                )
+                .unwrap();
+            assert_eq!(exit, ExitReason::BudgetExhausted, "{strategy:?}");
+            // Three instructions retired; the run stopped at the boundary after the store.
+            assert_eq!(
+                (retired, read(&guest)),
+                (3, (24, 1, Addr(CODE.0 + 6))),
+                "{strategy:?}"
+            );
+        }
+        assert!(
+            strategy == ExecutionStrategy::Interpreter
+                || engine.cache_stats().is_some_and(|stats| stats.resident > 0),
+            "the JIT compiled the block"
+        );
+    }
 }

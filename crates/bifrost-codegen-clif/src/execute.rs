@@ -29,6 +29,7 @@ struct Frame {
     fpcr: u64,
     fpsr: u64,
     fault_pc: u64,
+    deadline: u64,
 }
 
 const _: () = {
@@ -44,6 +45,7 @@ const _: () = {
     assert!(offset_of!(Frame, fpcr) == lower::FPCR as usize);
     assert!(offset_of!(Frame, fpsr) == lower::FPSR as usize);
     assert!(offset_of!(Frame, fault_pc) == lower::FAULT_PC as usize);
+    assert!(offset_of!(Frame, deadline) == lower::DEADLINE as usize);
 };
 
 impl Frame {
@@ -62,6 +64,7 @@ impl Frame {
             fpcr: 0,
             fpsr: 0,
             fault_pc: pc.0,
+            deadline: u64::MAX,
         }
     }
 
@@ -152,6 +155,12 @@ pub enum BlockExit {
         code: u32,
         data: u64,
     },
+    /// An `Op::ExitIf` ended the block after the instruction at `pc` retired; the thread PC
+    /// is `next`.
+    SideExit {
+        pc: GuestAddress,
+        next: GuestAddress,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -235,6 +244,19 @@ impl<Image: ExecutableImage> PublishedBlock<Image> {
         memory: &mut dyn GuestMemory,
         helpers: &dyn StateHelpers,
     ) -> Result<BlockExit, ExecutionError> {
+        let mut deadline = u64::MAX;
+        self.run_with_deadline(thread, memory, helpers, &mut deadline)
+    }
+
+    /// Like [`PublishedBlock::run_with_helpers`], with the cycle deadline that `Op::Deadline`
+    /// reads. Deadline requests from the memory lower `deadline`.
+    pub fn run_with_deadline(
+        &self,
+        thread: &mut GuestThread,
+        memory: &mut dyn GuestMemory,
+        helpers: &dyn StateHelpers,
+        deadline: &mut u64,
+    ) -> Result<BlockExit, ExecutionError> {
         if thread.cpu.isa() != self.guest_isa {
             return Err(ExecutionError::WrongGuestIsa);
         }
@@ -250,6 +272,7 @@ impl<Image: ExecutableImage> PublishedBlock<Image> {
         }
         let thread_id = thread.id;
         let mut frame = Frame::new(pc);
+        frame.deadline = *deadline;
         // Custom registers occupy the general slots by index, the cycle counter included.
         let cycle_slot = match &thread.cpu {
             CpuState::Custom(state) => state
@@ -289,6 +312,7 @@ impl<Image: ExecutableImage> PublishedBlock<Image> {
         };
         let failure = context.failure.take();
         frame.store(&mut thread.cpu);
+        *deadline = frame.deadline;
         if i64::from(status) == lower::DISPATCH {
             let next = GuestAddress(frame.next_pc);
             thread.cpu.set_pc(next);
@@ -297,6 +321,11 @@ impl<Image: ExecutableImage> PublishedBlock<Image> {
         let stopped = GuestAddress(frame.fault_pc);
         if !self.pcs.contains(&stopped) {
             return Err(ExecutionError::InvalidExit);
+        }
+        if i64::from(status) == lower::SIDE_EXIT {
+            let next = GuestAddress(frame.next_pc);
+            thread.cpu.set_pc(next);
+            return Ok(BlockExit::SideExit { pc: stopped, next });
         }
         thread.cpu.set_pc(stopped);
         let (class, access) = match i64::from(status) {
@@ -400,12 +429,16 @@ unsafe extern "C" fn run_helper(
             context.memory.set_time(frame.general[slot]);
         }
         let value = u128::from(value) | (u128::from(frame.helper_high) << 64);
-        context.access(
+        let result = context.access(
             GuestAddress(address),
             value,
             options,
             &mut frame.helper_vectors,
-        )
+        );
+        if let Some(request) = context.memory.take_deadline_request() {
+            frame.deadline = frame.deadline.min(request);
+        }
+        result
     }));
     match call {
         Ok(Ok(value)) => {

@@ -182,7 +182,99 @@ fn lift(
 /// Lifts a block for execution. When any page of the block is writable, the block ends after
 /// its first instruction that writes memory, so a store cannot change an instruction that the
 /// block has already lifted. The next block entry then checks the page generations again.
+/// Lifts a block for compilation: with a cycle counter, the block checks the deadline after
+/// each instruction, because compiled code cannot otherwise stop inside a block.
+#[cfg(feature = "jit-cranelift")]
 fn lift_block(
+    frontend: Option<&dyn GuestFrontend>,
+    isa: GuestIsa,
+    memory: &dyn GuestMemoryRead,
+    pc: GuestAddress,
+    limit: u32,
+) -> Result<IrFunction, ExecutionError> {
+    let mut function = confined_block(frontend, isa, memory, pc, limit)?;
+    if let Some(counter) = cycle_counter(frontend) {
+        insert_deadline_checks(&mut function, counter);
+    }
+    Ok(function)
+}
+
+/// The frontend layout's cycle counter register, if it has one.
+fn cycle_counter(frontend: Option<&dyn GuestFrontend>) -> Option<u16> {
+    frontend
+        .and_then(|frontend| frontend.target().register_layout())
+        .and_then(bifrost_core::RegisterLayout::cycle_counter)
+}
+
+/// After every instruction but the last, leaves the block when the cycle counter has reached
+/// the run's deadline, so runs stop at the first instruction boundary at or after it without
+/// splitting blocks. Untimed runs use a deadline that is never reached.
+#[cfg(feature = "jit-cranelift")]
+fn insert_deadline_checks(function: &mut IrFunction, counter: u16) {
+    use bifrost_ir::{Instruction, IntPredicate, Op, Register, Type, ValueId};
+    let Some(block) = function.blocks.first_mut() else {
+        return;
+    };
+    let mut next_value = 0u32;
+    for instruction in &block.instructions {
+        let _ = instruction.op.map_values(|value| {
+            next_value = next_value.max(value.0 + 1);
+            value
+        });
+    }
+    let _ = block.exit.clone().map_values(|value| {
+        next_value = next_value.max(value.0 + 1);
+        value
+    });
+    let mut fresh = || {
+        let value = ValueId(next_value);
+        next_value += 1;
+        value
+    };
+    let original = std::mem::take(&mut block.instructions);
+    let mut instructions = Vec::with_capacity(original.len() * 2);
+    for (index, instruction) in original.iter().enumerate() {
+        instructions.push(*instruction);
+        let Some(following) = original.get(index + 1) else {
+            continue;
+        };
+        if following.pc == instruction.pc {
+            continue;
+        }
+        let pc = instruction.pc;
+        let (cycles, deadline, reached, target) = (fresh(), fresh(), fresh(), fresh());
+        for op in [
+            Op::ReadRegister {
+                out: cycles,
+                register: Register::Custom(counter),
+            },
+            Op::Deadline { out: deadline },
+            Op::Compare {
+                out: reached,
+                predicate: IntPredicate::UnsignedLe,
+                lhs: deadline,
+                rhs: cycles,
+            },
+            Op::Const {
+                out: target,
+                ty: Type::GuestAddress,
+                bits: u128::from(following.pc.0),
+            },
+            Op::ExitIf {
+                condition: reached,
+                target,
+            },
+        ] {
+            instructions.push(Instruction { pc, op });
+        }
+    }
+    block.instructions = instructions;
+}
+
+/// Lifts a block for execution. When any page of the block is writable, the block ends after
+/// its first instruction that writes memory, so a store cannot change an instruction that the
+/// block has already lifted. The next block entry then checks the page generations again.
+fn confined_block(
     frontend: Option<&dyn GuestFrontend>,
     isa: GuestIsa,
     memory: &dyn GuestMemoryRead,
@@ -377,35 +469,39 @@ fn run_blocks(
     Ok((ExitReason::BudgetExhausted, retired))
 }
 
-/// The cycle counter register and the largest instruction cost for timed runs.
-fn cycle_source(frontend: Option<&dyn GuestFrontend>) -> Result<(u16, u64), ExecutionError> {
-    let frontend = frontend.ok_or(ExecutionError::CyclesUnavailable)?;
-    let counter = frontend
-        .target()
-        .register_layout()
-        .and_then(bifrost_core::RegisterLayout::cycle_counter)
-        .ok_or(ExecutionError::CyclesUnavailable)?;
-    let max = frontend
-        .max_cycles_per_instruction()
-        .filter(|&max| max > 0)
-        .ok_or(ExecutionError::CyclesUnavailable)?;
-    Ok((counter, u64::from(max)))
+/// Whether the thread's cycle counter has reached `deadline`.
+#[cfg(feature = "interp")]
+fn deadline_reached(thread: &GuestThread, counter: Option<u16>, deadline: u64) -> bool {
+    match (counter, &thread.cpu) {
+        (Some(counter), bifrost_core::CpuState::Custom(state)) if deadline != u64::MAX => state
+            .get(counter)
+            .is_some_and(|cycles| cycles as u64 >= deadline),
+        _ => false,
+    }
 }
 
-/// Runs until the thread's cycle counter reaches `deadline`, the instruction budget is spent,
-/// or another exit occurs, and returns the exit with the instructions retired.
-///
-/// Runs of `(deadline - now) / max_cost` instructions cannot pass the deadline, so blocks
-/// keep their full length until the last stretch, which is single-stepped. The run therefore
-/// stops at the first instruction boundary at or after the deadline.
+/// The cycle counter register for timed runs.
+fn cycle_source(frontend: Option<&dyn GuestFrontend>) -> Result<u16, ExecutionError> {
+    cycle_counter(frontend).ok_or(ExecutionError::CyclesUnavailable)
+}
+
+/// Runs whole blocks until the thread's cycle counter reaches the deadline, the instruction
+/// budget is spent, or another exit occurs, and returns the exit with the instructions
+/// retired. Translated blocks check the deadline after every instruction and leave as soon
+/// as it is reached, so the run stops at the first instruction boundary at or after it. Each
+/// call of `run_block` returns the deadline as memory requests may have lowered it.
 fn run_timed(
     isa: GuestIsa,
     thread: &mut GuestThread,
     budget: ExecutionBudget,
-    deadline: u64,
-    (counter, max_cost): (u16, u64),
-    mut run_block: impl FnMut(&mut GuestThread, u64) -> Result<(ExitReason, u64), ExecutionError>,
+    counter: u16,
+    mut run_block: impl FnMut(&mut GuestThread, u64) -> Result<(ExitReason, u64, u64), ExecutionError>,
+    mut deadline: u64,
 ) -> Result<(ExitReason, u64), ExecutionError> {
+    check_isa(isa, thread)?;
+    if let Some(fault) = thread.pending_fault {
+        return Ok((ExitReason::Fault(fault), 0));
+    }
     let mut remaining = budget.instructions;
     let mut retired = 0u64;
     loop {
@@ -418,16 +514,11 @@ fn run_timed(
         if remaining == 0 || now >= deadline {
             return Ok((ExitReason::BudgetExhausted, retired));
         }
-        let step = ((deadline - now) / max_cost).clamp(1, remaining);
-        let (exit, executed) = run_blocks(
-            isa,
-            thread,
-            ExecutionBudget { instructions: step },
-            &mut run_block,
-        )?;
+        let (exit, executed, lowered) = run_block(thread, remaining)?;
+        deadline = deadline.min(lowered);
         retired = retired.saturating_add(executed);
         match exit {
-            ExitReason::BudgetExhausted => remaining -= step,
+            ExitReason::Dispatch(_) => remaining = remaining.saturating_sub(executed.max(1)),
             other => return Ok((other, retired)),
         }
     }
@@ -526,6 +617,8 @@ pub struct RawInterpreter<'a> {
     trace: &'a mut dyn TraceSink,
     cache: cache::BlockCache<VerifiedIrFunction>,
     retired: u64,
+    /// The deadline of the current run, or `u64::MAX` for untimed runs.
+    deadline: u64,
 }
 
 #[cfg(feature = "interp")]
@@ -563,6 +656,7 @@ impl<'a> RawInterpreter<'a> {
             trace,
             cache: cache::BlockCache::new(DEFAULT_INTERPRETER_CACHE_CAPACITY),
             retired: 0,
+            deadline: u64::MAX,
         }
     }
 
@@ -580,6 +674,7 @@ impl<'a> RawInterpreter<'a> {
             trace,
             cache: cache::BlockCache::new(DEFAULT_INTERPRETER_CACHE_CAPACITY),
             retired: 0,
+            deadline: u64::MAX,
         }
     }
 
@@ -602,19 +697,29 @@ impl<'a> RawInterpreter<'a> {
     /// Runs until the thread's cycle counter reaches `deadline`: the run stops at the first
     /// instruction boundary at or after it, at the end of `budget`, or at another exit. A
     /// reached deadline and a spent budget both return [`ExitReason::BudgetExhausted`]; the
-    /// cycle counter tells them apart. The frontend must report
-    /// [`GuestFrontend::max_cycles_per_instruction`] and its layout a cycle counter.
+    /// cycle counter tells them apart. The frontend's layout must have a cycle counter.
     pub fn run_until_cycle(
         &mut self,
         thread: &mut GuestThread,
         budget: ExecutionBudget,
         deadline: u64,
     ) -> Result<ExitReason, ExecutionError> {
-        let source = cycle_source(self.frontend)?;
+        let counter = cycle_source(self.frontend)?;
         let isa = self.isa;
-        let (exit, retired) = run_timed(isa, thread, budget, deadline, source, |thread, limit| {
-            self.run_block(thread, limit)
-        })?;
+        self.deadline = deadline;
+        let result = run_timed(
+            isa,
+            thread,
+            budget,
+            counter,
+            |thread, limit| {
+                let (exit, executed) = self.run_block(thread, limit)?;
+                Ok((exit, executed, self.deadline))
+            },
+            deadline,
+        );
+        self.deadline = u64::MAX;
+        let (exit, retired) = result?;
         self.retired = self.retired.saturating_add(retired);
         Ok(exit)
     }
@@ -671,6 +776,7 @@ impl<'a> RawInterpreter<'a> {
             &mut *self.trace,
             thread,
             limit,
+            &mut self.deadline,
         )
         .map(|(exit, executed, _)| (exit, executed))
     }
@@ -680,6 +786,8 @@ impl<'a> RawInterpreter<'a> {
 /// and returns the exit, the instructions that completed and, for a block that ended before
 /// its lift limit, its length.
 #[cfg(feature = "interp")]
+// Shared by the interpreter and the JIT's cold tier, which own these fields separately.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn interpret_block(
     cache: &mut cache::BlockCache<VerifiedIrFunction>,
     frontend: Option<&dyn GuestFrontend>,
@@ -688,6 +796,7 @@ pub(crate) fn interpret_block(
     trace: &mut dyn TraceSink,
     thread: &mut GuestThread,
     limit: u64,
+    deadline: &mut u64,
 ) -> Result<(ExitReason, u64, Option<u32>), ExecutionError> {
     use bifrost_interpreter::{Interpreter, InterpreterError, StepOutcome};
 
@@ -703,7 +812,8 @@ pub(crate) fn interpret_block(
             cache.value(slot)
         }
         None => {
-            let function = match lift_block(frontend, isa, &*memory, pc, lift_limit) {
+            // The interpreter checks deadlines itself between instructions.
+            let function = match confined_block(frontend, isa, &*memory, pc, lift_limit) {
                 Ok(function) => function,
                 Err(error) => {
                     return report_lift_failure(trace, thread, error)
@@ -727,33 +837,40 @@ pub(crate) fn interpret_block(
     };
     let mut interpreter = Interpreter::with_helpers(function, &[], helpers(frontend, isa))
         .map_err(ExecutionError::Interpreter)?;
+    interpreter.set_deadline(*deadline);
+    let counter = cycle_counter(frontend);
     let mut executed = 0;
-    loop {
-        let outcome = interpreter
-            .step(thread, memory, trace)
-            .map_err(|error| match error {
-                InterpreterError::Helper { pc, failure } => {
-                    helper_error(pc, failure, ExecutionError::Interpreter(error))
-                }
-                error => ExecutionError::Interpreter(error),
-            })?;
+    let result = loop {
+        let outcome = match interpreter.step(thread, memory, trace) {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                break Err(match error {
+                    InterpreterError::Helper { pc, failure } => {
+                        helper_error(pc, failure, ExecutionError::Interpreter(error))
+                    }
+                    error => ExecutionError::Interpreter(error),
+                });
+            }
+        };
         match outcome {
             StepOutcome::Continue(next) => {
                 executed += 1;
-                if executed == limit {
-                    return Ok((ExitReason::Dispatch(next), executed, complete));
+                if executed == limit || deadline_reached(thread, counter, interpreter.deadline()) {
+                    break Ok((ExitReason::Dispatch(next), executed, complete));
                 }
             }
             StepOutcome::Dispatch(next) => {
-                return Ok((ExitReason::Dispatch(next), executed + 1, complete));
+                break Ok((ExitReason::Dispatch(next), executed + 1, complete));
             }
-            StepOutcome::Fault(fault) => return Ok((ExitReason::Fault(fault), executed, complete)),
+            StepOutcome::Fault(fault) => break Ok((ExitReason::Fault(fault), executed, complete)),
             StepOutcome::Service { pc, code, data } => {
-                return Ok((service_exit(isa, pc, code, data), executed, complete));
+                break Ok((service_exit(isa, pc, code, data), executed, complete));
             }
-            _ => return Err(ExecutionError::UnexpectedIrExit),
+            _ => break Err(ExecutionError::UnexpectedIrExit),
         }
-    }
+    };
+    *deadline = interpreter.deadline();
+    result
 }
 
 #[cfg(feature = "interp")]

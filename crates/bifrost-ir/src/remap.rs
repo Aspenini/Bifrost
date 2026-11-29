@@ -6,6 +6,11 @@ impl Op {
         let mut m = |id| map(id);
         match self {
             Self::RequireFeature(_) | Self::Fence | Self::Helper { .. } => self,
+            Self::ExitIf { condition, target } => Self::ExitIf {
+                condition: m(condition),
+                target: m(target),
+            },
+            Self::Deadline { out } => Self::Deadline { out: m(out) },
             Self::Const { out, ty, bits } => Self::Const {
                 out: m(out),
                 ty,

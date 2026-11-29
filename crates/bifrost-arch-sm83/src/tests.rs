@@ -84,9 +84,6 @@ fn memory(program: &[u8]) -> AddressSpace {
         .map(GuestAddress(0), 0x1_0000, Protection::ReadWrite)
         .unwrap();
     memory
-        .map(GuestAddress(SCRATCH), 0x1000, Protection::ReadWrite)
-        .unwrap();
-    memory
         .write(GuestAddress(u64::from(ORIGIN)), program)
         .unwrap();
     memory
@@ -163,9 +160,6 @@ fn run(program: &[u8], regs: Regs, memory_setup: &[(u16, u8)], instructions: u64
     let observe = |exit, guest: &GuestThread, ram: &AddressSpace| {
         let mut bytes = vec![0; 0x1_0000];
         ram.read(GuestAddress(0), &mut bytes).unwrap();
-        let mut scratch = vec![0; 4];
-        ram.read(GuestAddress(SCRATCH), &mut scratch).unwrap();
-        bytes.extend(scratch);
         Outcome {
             exit,
             regs: read_regs(guest),
@@ -595,9 +589,8 @@ fn loads_stack_calls_and_returns() {
     assert_eq!(out.ram[0xc020], 0x55);
     assert_eq!(out.regs.sp, 0xd000);
     assert_eq!(out.ime, 0);
-    // The untaken CALL NZ wrote only to the scratch location: both bytes land there, so the
-    // low byte of the return address remains.
-    assert_eq!(&out.ram[0x1_0000..0x1_0000 + 2], &[0x1e, 0x00]);
+    // The untaken CALL NZ left the stack alone: below SP only the taken CALL's return address.
+    assert_eq!(out.ram[0xcffd], 0);
     assert_eq!(&out.ram[0xcffe..0xd000], &[0x21, 0x01]);
     let cycles = 12
         + 12
