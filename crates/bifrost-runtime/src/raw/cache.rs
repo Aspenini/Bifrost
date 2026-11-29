@@ -14,12 +14,18 @@ pub struct CacheStats {
     pub resident: usize,
 }
 
-/// A translation is stored under its entry PC and the instruction limit it was lifted with.
-/// A block that ended before its limit is complete and is stored under the default limit.
+/// A translation is stored under its entry PC, the instruction limit it was lifted with,
+/// and the generation of the code page at its entry. A block that ended before its limit is
+/// complete and is stored under the default limit.
+///
+/// Keying by generation lets translations of different code at the same address coexist, as
+/// when a machine switches banks under running code and later switches back; translations
+/// of code that will not return age out of the cache instead of being looked up again.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 struct Key {
     pc: GuestAddress,
     limit: u32,
+    generation: u64,
 }
 
 struct Slot<T> {
@@ -107,6 +113,13 @@ impl<T> BlockCache<T> {
         &self.slots[slot].value
     }
 
+    /// The instruction count of a translation that ended before its lift limit.
+    #[cfg(feature = "interp")]
+    pub(crate) fn complete_length(&self, slot: usize) -> Option<u32> {
+        let entry = &self.slots[slot];
+        (entry.key.limit == MAX_BLOCK_INSTRUCTIONS).then_some(entry.instructions)
+    }
+
     /// Finds a current translation at `pc` that runs at most `limit` instructions, or any
     /// complete translation when `whole` is set. Stale translations are discarded.
     pub(crate) fn find(
@@ -117,11 +130,21 @@ impl<T> BlockCache<T> {
         whole: bool,
     ) -> Option<usize> {
         let limit = limit.clamp(1, MAX_BLOCK_INSTRUCTIONS);
+        let Some(generation) = memory.code_page(pc).map(|page| page.generation) else {
+            self.misses = self.misses.saturating_add(1);
+            return None;
+        };
         let complete = Key {
             pc,
             limit: MAX_BLOCK_INSTRUCTIONS,
+            generation,
         };
-        let found = [complete, Key { pc, limit }].into_iter().find_map(|key| {
+        let limited = Key {
+            pc,
+            limit,
+            generation,
+        };
+        let found = [complete, limited].into_iter().find_map(|key| {
             let slot = *self.index.get(&key)?;
             if !current(memory, &self.slots[slot].pages) {
                 self.remove(slot);
@@ -164,6 +187,7 @@ impl<T> BlockCache<T> {
             } else {
                 limit
             },
+            generation: pages.first().map_or(0, |page| page.generation),
         };
         if let Some(&slot) = self.index.get(&key) {
             self.remove(slot);

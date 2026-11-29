@@ -20,7 +20,7 @@ enum State {
         any(target_arch = "x86_64", target_arch = "aarch64"),
         any(target_os = "linux", target_os = "windows")
     ))]
-    Jit(Option<Jit>),
+    Jit(Option<Box<Jit>>),
 }
 
 /// The executor of one guest CPU for a machine that owns the CPU's memory.
@@ -31,6 +31,9 @@ enum State {
 /// created from an [`ExecutionPolicy`]: the plan's primary strategy is tried first, then its
 /// fallbacks, and a strategy whose executor cannot be created, such as a JIT on a host that
 /// refuses executable memory, gives way to the next.
+///
+/// The JIT is tiered: blocks run in the interpreter until they are hot, so code that runs
+/// rarely, and runs cut short by cycle deadlines, never wait for the compiler.
 ///
 /// Every run must use the same frontend configuration and memory; a different
 /// [`GuestFrontend::translation_key`] or [`bifrost_core::GuestMemoryRead::identity`] discards
@@ -84,13 +87,14 @@ impl Engine {
             ))]
             ExecutionStrategy::Jit => {
                 let mut trace = ();
-                let jit = super::RawJit::with_frontend(
+                let mut jit = super::RawJit::with_frontend(
                     frontend,
                     memory,
                     &mut trace,
                     super::SystemJitMemory,
                 )?;
-                Ok(State::Jit(Some(jit.detach())))
+                jit.set_tiering(Some(super::jit::DEFAULT_TIERING_THRESHOLD));
+                Ok(State::Jit(Some(Box::new(jit.detach()))))
             }
             other => Err(ExecutionError::Policy(
                 bifrost_core::PolicyError::Unavailable(other, "this build cannot provide it"),
@@ -101,6 +105,19 @@ impl Engine {
     /// The strategy the policy resolved to on this build and host.
     pub const fn strategy(&self) -> ExecutionStrategy {
         self.strategy
+    }
+
+    /// Translation reuse so far, for diagnosing how well a guest's code caches.
+    pub fn cache_stats(&self) -> Option<super::CacheStats> {
+        match &self.state {
+            State::Interpreter(state) => state.as_ref().map(InterpreterState::cache_stats),
+            #[cfg(all(
+                feature = "jit-cranelift",
+                any(target_arch = "x86_64", target_arch = "aarch64"),
+                any(target_os = "linux", target_os = "windows")
+            ))]
+            State::Jit(state) => state.as_deref().map(super::JitState::cache_stats),
+        }
     }
 
     /// Runs like [`Executor::run`], or to a cycle deadline like
@@ -137,14 +154,18 @@ impl Engine {
             ))]
             State::Jit(slot) => {
                 let mut executor = match slot.take() {
-                    Some(state) => super::RawJit::attach(state, frontend, memory, &mut trace),
+                    Some(state) => super::RawJit::attach(*state, frontend, memory, &mut trace),
                     // A run that unwound left no state; start again with an empty cache.
-                    None => super::RawJit::with_frontend(
-                        frontend,
-                        memory,
-                        &mut trace,
-                        super::SystemJitMemory,
-                    )?,
+                    None => {
+                        let mut jit = super::RawJit::with_frontend(
+                            frontend,
+                            memory,
+                            &mut trace,
+                            super::SystemJitMemory,
+                        )?;
+                        jit.set_tiering(Some(super::jit::DEFAULT_TIERING_THRESHOLD));
+                        jit
+                    }
                 };
                 let before = executor.retired_instructions();
                 let exit = match deadline {
@@ -152,7 +173,7 @@ impl Engine {
                     None => executor.run(thread, budget),
                 };
                 let retired = executor.retired_instructions() - before;
-                *slot = Some(executor.detach());
+                *slot = Some(Box::new(executor.detach()));
                 Ok((exit?, retired))
             }
         }

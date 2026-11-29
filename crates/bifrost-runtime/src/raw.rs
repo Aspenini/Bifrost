@@ -492,7 +492,7 @@ fn block_limit(limit: u64) -> u32 {
 }
 
 #[cfg(feature = "interp")]
-const DEFAULT_INTERPRETER_CACHE_CAPACITY: usize = 1024;
+pub(crate) const DEFAULT_INTERPRETER_CACHE_CAPACITY: usize = 1024;
 
 /// Interprets decoded and verified raw guest blocks using the selected baseline guest.
 ///
@@ -659,69 +659,99 @@ impl<'a> RawInterpreter<'a> {
         thread: &mut GuestThread,
         limit: u64,
     ) -> Result<(ExitReason, u64), ExecutionError> {
-        use bifrost_interpreter::{Interpreter, InterpreterError, StepOutcome};
-
         check_isa(self.isa, thread)?;
         if let Some(fault) = thread.pending_fault {
             return Ok((ExitReason::Fault(fault), 0));
         }
-        let pc = thread.cpu.pc();
-        let limit = limit.max(1);
-        let lift_limit = block_limit(limit);
-        let owned;
-        // The interpreter stops after any instruction, so a complete block is always usable.
-        let function = match self.cache.find(&*self.memory, pc, lift_limit, true) {
-            Some(slot) => self.cache.value(slot),
-            None => {
-                let function =
-                    match lift_block(self.frontend, self.isa, &*self.memory, pc, lift_limit) {
-                        Ok(function) => function,
-                        Err(error) => return report_lift_failure(self.trace, thread, error),
-                    };
-                let block = &function.blocks[0];
-                let (span, count) = (block.span, block.instruction_count());
-                let verified = function.verify().map_err(ExecutionError::Verify)?;
-                match self
-                    .cache
-                    .insert(&*self.memory, pc, lift_limit, span, count, verified)
-                {
-                    Ok(slot) => self.cache.value(slot),
-                    Err(verified) => {
-                        owned = verified;
-                        &owned
-                    }
+        interpret_block(
+            &mut self.cache,
+            self.frontend,
+            self.isa,
+            &mut *self.memory,
+            &mut *self.trace,
+            thread,
+            limit,
+        )
+        .map(|(exit, executed, _)| (exit, executed))
+    }
+}
+
+/// Interprets at most `limit` instructions of the block at the thread PC, through `cache`,
+/// and returns the exit, the instructions that completed and, for a block that ended before
+/// its lift limit, its length.
+#[cfg(feature = "interp")]
+pub(crate) fn interpret_block(
+    cache: &mut cache::BlockCache<VerifiedIrFunction>,
+    frontend: Option<&dyn GuestFrontend>,
+    isa: GuestIsa,
+    memory: &mut dyn GuestMemory,
+    trace: &mut dyn TraceSink,
+    thread: &mut GuestThread,
+    limit: u64,
+) -> Result<(ExitReason, u64, Option<u32>), ExecutionError> {
+    use bifrost_interpreter::{Interpreter, InterpreterError, StepOutcome};
+
+    let pc = thread.cpu.pc();
+    let limit = limit.max(1);
+    let lift_limit = block_limit(limit);
+    let owned;
+    let mut complete = None;
+    // The interpreter stops after any instruction, so a complete block is always usable.
+    let function = match cache.find(&*memory, pc, lift_limit, true) {
+        Some(slot) => {
+            complete = cache.complete_length(slot);
+            cache.value(slot)
+        }
+        None => {
+            let function = match lift_block(frontend, isa, &*memory, pc, lift_limit) {
+                Ok(function) => function,
+                Err(error) => {
+                    return report_lift_failure(trace, thread, error)
+                        .map(|(exit, executed)| (exit, executed, None));
+                }
+            };
+            let block = &function.blocks[0];
+            let (span, count) = (block.span, block.instruction_count());
+            if count < lift_limit {
+                complete = Some(count);
+            }
+            let verified = function.verify().map_err(ExecutionError::Verify)?;
+            match cache.insert(&*memory, pc, lift_limit, span, count, verified) {
+                Ok(slot) => cache.value(slot),
+                Err(verified) => {
+                    owned = verified;
+                    &owned
                 }
             }
-        };
-        let mut interpreter =
-            Interpreter::with_helpers(function, &[], helpers(self.frontend, self.isa))
-                .map_err(ExecutionError::Interpreter)?;
-        let mut executed = 0;
-        loop {
-            let outcome = interpreter
-                .step(thread, self.memory, self.trace)
-                .map_err(|error| match error {
-                    InterpreterError::Helper { pc, failure } => {
-                        helper_error(pc, failure, ExecutionError::Interpreter(error))
-                    }
-                    error => ExecutionError::Interpreter(error),
-                })?;
-            match outcome {
-                StepOutcome::Continue(next) => {
-                    executed += 1;
-                    if executed == limit {
-                        return Ok((ExitReason::Dispatch(next), executed));
-                    }
+        }
+    };
+    let mut interpreter = Interpreter::with_helpers(function, &[], helpers(frontend, isa))
+        .map_err(ExecutionError::Interpreter)?;
+    let mut executed = 0;
+    loop {
+        let outcome = interpreter
+            .step(thread, memory, trace)
+            .map_err(|error| match error {
+                InterpreterError::Helper { pc, failure } => {
+                    helper_error(pc, failure, ExecutionError::Interpreter(error))
                 }
-                StepOutcome::Dispatch(next) => {
-                    return Ok((ExitReason::Dispatch(next), executed + 1));
+                error => ExecutionError::Interpreter(error),
+            })?;
+        match outcome {
+            StepOutcome::Continue(next) => {
+                executed += 1;
+                if executed == limit {
+                    return Ok((ExitReason::Dispatch(next), executed, complete));
                 }
-                StepOutcome::Fault(fault) => return Ok((ExitReason::Fault(fault), executed)),
-                StepOutcome::Service { pc, code, data } => {
-                    return Ok((service_exit(self.isa, pc, code, data), executed));
-                }
-                _ => return Err(ExecutionError::UnexpectedIrExit),
             }
+            StepOutcome::Dispatch(next) => {
+                return Ok((ExitReason::Dispatch(next), executed + 1, complete));
+            }
+            StepOutcome::Fault(fault) => return Ok((ExitReason::Fault(fault), executed, complete)),
+            StepOutcome::Service { pc, code, data } => {
+                return Ok((service_exit(isa, pc, code, data), executed, complete));
+            }
+            _ => return Err(ExecutionError::UnexpectedIrExit),
         }
     }
 }

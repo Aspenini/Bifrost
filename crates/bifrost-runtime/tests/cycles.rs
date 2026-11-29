@@ -432,3 +432,120 @@ fn memories_see_the_cycle_of_each_access() {
         );
     }
 }
+
+#[cfg(all(
+    feature = "jit-cranelift",
+    any(target_arch = "x86_64", target_arch = "aarch64"),
+    any(target_os = "linux", target_os = "windows")
+))]
+#[test]
+fn tiered_jits_compile_only_hot_complete_blocks() {
+    use bifrost_runtime::raw::{Executor, RawJit, SystemJitMemory};
+    let frontend = Timed::new(true);
+    let mut trace = ();
+    // LOOP is one complete two-instruction block.
+    let mut ram = memory(&LOOP);
+    let mut guest = thread(&frontend);
+    let mut jit = RawJit::with_frontend(&frontend, &mut ram, &mut trace, SystemJitMemory).unwrap();
+    jit.set_tiering(Some(3));
+    // Each run executes the block twice; the third execution compiles it.
+    let twice = ExecutionBudget { instructions: 4 };
+    jit.run(&mut guest, twice).unwrap();
+    assert_eq!(jit.cache_stats().resident, 0, "still interpreted");
+    jit.run(&mut guest, twice).unwrap();
+    assert_eq!(jit.cache_stats().resident, 1, "compiled once hot");
+    let before = jit.cache_stats().hits;
+    jit.run(&mut guest, twice).unwrap();
+    assert!(jit.cache_stats().hits > before, "and run compiled");
+    assert_eq!(read(&guest), (120, 6, CODE));
+    // Runs cut short inside the block are interpreted however often they happen.
+    let mut ram = memory(&LOOP);
+    let mut guest = thread(&frontend);
+    let mut jit = RawJit::with_frontend(&frontend, &mut ram, &mut trace, SystemJitMemory).unwrap();
+    jit.set_tiering(Some(3));
+    for _ in 0..20 {
+        jit.run(&mut guest, ExecutionBudget { instructions: 1 })
+            .unwrap();
+    }
+    assert_eq!(jit.cache_stats().resident, 0);
+    assert_eq!(read(&guest), (200, 10, CODE));
+}
+
+/// Two banks of code at the same address, with code-page generations that name the bank.
+struct Banked {
+    banks: [Vec<u8>; 2],
+    bank: usize,
+}
+
+impl GuestMemoryRead for Banked {
+    fn read(
+        &self,
+        address: Addr,
+        output: &mut [u8],
+    ) -> Result<(), bifrost_runtime::core::MemoryError> {
+        let offset = address
+            .0
+            .checked_sub(CODE.0)
+            .ok_or(bifrost_runtime::core::MemoryError::Unmapped(address))?
+            as usize;
+        let bank = &self.banks[self.bank];
+        let bytes = bank
+            .get(offset..offset + output.len())
+            .ok_or(bifrost_runtime::core::MemoryError::Unmapped(address))?;
+        output.copy_from_slice(bytes);
+        Ok(())
+    }
+
+    fn fetch(
+        &self,
+        address: Addr,
+        output: &mut [u8],
+    ) -> Result<(), bifrost_runtime::core::MemoryError> {
+        self.read(address, output)
+    }
+
+    fn code_page(&self, address: Addr) -> Option<bifrost_runtime::core::CodePage> {
+        (address.0 >= CODE.0).then_some(bifrost_runtime::core::CodePage {
+            start: CODE,
+            len: 0x1000,
+            generation: self.bank as u64 + 1,
+            writable: false,
+        })
+    }
+}
+
+impl GuestMemory for Banked {
+    fn write(&mut self, address: Addr, _: &[u8]) -> Result<(), bifrost_runtime::core::MemoryError> {
+        Err(bifrost_runtime::core::MemoryError::Unmapped(address))
+    }
+}
+
+#[test]
+fn translations_of_switched_banks_stay_cached() {
+    // Bank 0 adds 1, bank 1 adds 2; both then request service 7.
+    let mut memory = Banked {
+        banks: [vec![0x02, 0x01, 0xff, 0x07], vec![0x02, 0x02, 0xff, 0x07]],
+        bank: 0,
+    };
+    let frontend = Timed::new(true);
+    let mut trace = ();
+    let mut guest = thread(&frontend);
+    let budget = ExecutionBudget { instructions: 10 };
+    let mut interpreter = RawInterpreter::with_frontend(&frontend, &mut memory, &mut trace);
+    let mut expected_a = 0;
+    for bank in [0, 1, 0, 1, 0] {
+        guest.cpu.set_pc(CODE);
+        interpreter.memory_mut().write(CODE, &[]).ok();
+        let state = interpreter.detach();
+        memory.bank = bank;
+        interpreter = RawInterpreter::attach(state, &frontend, &mut memory, &mut trace);
+        let exit =
+            bifrost_runtime::raw::Executor::run(&mut interpreter, &mut guest, budget).unwrap();
+        assert!(matches!(exit, ExitReason::Service { data: 7, .. }));
+        expected_a += bank as u128 + 1;
+        assert_eq!(read(&guest).1, expected_a);
+    }
+    // Each bank's block was lifted once; switching back found it again.
+    let stats = interpreter.cache_stats();
+    assert_eq!((stats.misses, stats.resident), (2, 2), "{stats:?}");
+}

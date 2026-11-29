@@ -9,6 +9,8 @@ use bifrost_core::GuestMemory;
 use bifrost_core::{GuestAddress, GuestIsa, GuestTarget, GuestThread, TraceEvent, TraceSink};
 use bifrost_executor::{ExecutionBudget, Executor, ExitReason};
 use bifrost_host::jit::JitMemoryManager;
+#[cfg(feature = "interp")]
+use bifrost_ir::MAX_BLOCK_INSTRUCTIONS;
 use bifrost_memory::AddressSpace;
 
 #[cfg(all(
@@ -22,9 +24,35 @@ pub use bifrost_host_linux::jit::LinuxJitMemory as SystemJitMemory;
 ))]
 pub use bifrost_host_windows::jit::WindowsJitMemory as SystemJitMemory;
 
-const DEFAULT_CACHE_CAPACITY: usize = 256;
+const DEFAULT_CACHE_CAPACITY: usize = 1024;
+/// Executions in the interpreter after which `raw::Engine` compiles a block.
+#[cfg(feature = "interp")]
+pub(crate) const DEFAULT_TIERING_THRESHOLD: u32 = 50;
 
-/// A Cranelift executor for one caller-owned guest address space.
+/// Blocks the JIT interprets until they are hot, with their execution counts.
+#[cfg(feature = "interp")]
+struct Tiering {
+    threshold: u32,
+    cold: BlockCache<bifrost_ir::VerifiedIrFunction>,
+    heat: std::collections::HashMap<GuestAddress, u32>,
+}
+
+#[cfg(feature = "interp")]
+impl Tiering {
+    fn new(threshold: u32) -> Self {
+        Self {
+            threshold: threshold.max(1),
+            cold: BlockCache::new(super::DEFAULT_INTERPRETER_CACHE_CAPACITY),
+            heat: std::collections::HashMap::new(),
+        }
+    }
+
+    fn clear(&mut self) {
+        self.cold.clear();
+        self.heat.clear();
+    }
+}
+
 /// A detached JIT's compiler, published blocks and counters. See [`RawJit::detach`].
 pub struct JitState<M: JitMemoryManager> {
     isa: GuestIsa,
@@ -34,6 +62,8 @@ pub struct JitState<M: JitMemoryManager> {
     cache: BlockCache<PublishedBlock<M::Image>>,
     cache_owner: Option<u64>,
     retired: u64,
+    #[cfg(feature = "interp")]
+    tiering: Option<Tiering>,
 }
 
 impl<M: JitMemoryManager> JitState<M> {
@@ -58,6 +88,8 @@ pub struct RawJit<'a, M: JitMemoryManager, G: GuestMemory = AddressSpace> {
     cache: BlockCache<PublishedBlock<M::Image>>,
     cache_owner: Option<u64>,
     retired: u64,
+    #[cfg(feature = "interp")]
+    tiering: Option<Tiering>,
 }
 
 impl<'a, M: JitMemoryManager, G: GuestMemory> RawJit<'a, M, G> {
@@ -100,6 +132,8 @@ impl<'a, M: JitMemoryManager, G: GuestMemory> RawJit<'a, M, G> {
             cache: BlockCache::new(DEFAULT_CACHE_CAPACITY),
             cache_owner,
             retired: 0,
+            #[cfg(feature = "interp")]
+            tiering: None,
         })
     }
 
@@ -118,6 +152,16 @@ impl<'a, M: JitMemoryManager, G: GuestMemory> RawJit<'a, M, G> {
 
     pub fn memory_mut(&mut self) -> &mut G {
         self.memory
+    }
+
+    /// Interprets each block until it has run `threshold` times, then compiles it; `None`
+    /// compiles every block on first use. Tiering keeps code that runs rarely, and runs cut
+    /// short by budgets or cycle deadlines, out of the compiler: only complete blocks that fit
+    /// the requested run are compiled, and shorter runs are interpreted. Compile errors still
+    /// surface, when the block first becomes hot.
+    #[cfg(feature = "interp")]
+    pub fn set_tiering(&mut self, threshold: Option<u32>) {
+        self.tiering = threshold.map(Tiering::new);
     }
 
     /// Bounds the number of resident executable blocks. Zero disables caching.
@@ -164,6 +208,8 @@ impl<'a, M: JitMemoryManager, G: GuestMemory> RawJit<'a, M, G> {
             cache: self.cache,
             cache_owner: self.cache_owner,
             retired: self.retired,
+            #[cfg(feature = "interp")]
+            tiering: self.tiering,
         }
     }
 
@@ -176,8 +222,14 @@ impl<'a, M: JitMemoryManager, G: GuestMemory> RawJit<'a, M, G> {
         trace: &'a mut dyn TraceSink,
     ) -> Self {
         let mut cache = state.cache;
+        #[cfg(feature = "interp")]
+        let mut tiering = state.tiering;
         if state.isa != frontend.target().isa() || state.key != frontend.translation_key() {
             cache.clear();
+            #[cfg(feature = "interp")]
+            if let Some(tiering) = &mut tiering {
+                tiering.clear();
+            }
         }
         Self {
             isa: frontend.target().isa(),
@@ -190,6 +242,8 @@ impl<'a, M: JitMemoryManager, G: GuestMemory> RawJit<'a, M, G> {
             // A different address space is detected and cleared on the next run.
             cache_owner: state.cache_owner,
             retired: state.retired,
+            #[cfg(feature = "interp")]
+            tiering,
         }
     }
 
@@ -212,6 +266,10 @@ impl<'a, M: JitMemoryManager, G: GuestMemory> RawJit<'a, M, G> {
         let pc = thread.cpu.pc();
         if self.cache_owner != self.memory.identity() {
             self.cache.clear();
+            #[cfg(feature = "interp")]
+            if let Some(tiering) = &mut self.tiering {
+                tiering.clear();
+            }
             self.cache_owner = self.memory.identity();
         }
         let lift_limit = block_limit(limit);
@@ -219,6 +277,10 @@ impl<'a, M: JitMemoryManager, G: GuestMemory> RawJit<'a, M, G> {
         let published = match self.cache.find(&*self.memory, pc, lift_limit, false) {
             Some(slot) => self.cache.value(slot),
             None => {
+                #[cfg(feature = "interp")]
+                if self.tiering.is_some() {
+                    return self.run_cold(thread, pc, limit);
+                }
                 let code = match self.compile(pc, lift_limit) {
                     Ok(code) => code,
                     #[cfg(feature = "guest-x86_64")]
@@ -288,6 +350,61 @@ impl<'a, M: JitMemoryManager, G: GuestMemory> RawJit<'a, M, G> {
             }
             Err(error) => Err(ExecutionError::Jit(error)),
         }
+    }
+
+    /// Interprets a block that has no compiled code, and compiles it once it is hot.
+    #[cfg(feature = "interp")]
+    fn run_cold(
+        &mut self,
+        thread: &mut GuestThread,
+        pc: GuestAddress,
+        limit: u64,
+    ) -> Result<(ExitReason, u64), ExecutionError> {
+        let tiering = self
+            .tiering
+            .as_mut()
+            .ok_or(ExecutionError::UnexpectedIrExit)?;
+        let (exit, executed, complete) = super::interpret_block(
+            &mut tiering.cold,
+            self.frontend,
+            self.isa,
+            &mut *self.memory,
+            &mut *self.trace,
+            thread,
+            limit,
+        )?;
+        // Only a complete block that fits the run can replace interpretation.
+        let Some(length) = complete.filter(|&length| u64::from(length) <= limit.max(1)) else {
+            return Ok((exit, executed));
+        };
+        let _ = length;
+        let count = tiering.heat.entry(pc).or_insert(0);
+        *count += 1;
+        let hot = *count >= tiering.threshold;
+        if hot {
+            tiering.heat.remove(&pc);
+        }
+        if tiering.heat.len() > 1 << 16 {
+            tiering.heat.clear();
+        }
+        if hot {
+            let code = self.compile(pc, MAX_BLOCK_INSTRUCTIONS)?;
+            let span = code.guest_span();
+            let count = code.guest_pcs().len() as u32;
+            let published = code
+                .publish(&self.manager)
+                .map_err(ExecutionError::Publish)?;
+            // Memory that does not track pages runs the block interpreted again next time.
+            let _ = self.cache.insert(
+                &*self.memory,
+                pc,
+                MAX_BLOCK_INSTRUCTIONS,
+                span,
+                count,
+                published,
+            );
+        }
+        Ok((exit, executed))
     }
 
     fn compile(&mut self, pc: GuestAddress, limit: u32) -> Result<MachineCode, ExecutionError> {

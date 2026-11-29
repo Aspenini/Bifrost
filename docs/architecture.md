@@ -30,6 +30,8 @@ A frontend describes the family's revisions, extensions and quirks with a `bifro
 
 Frontends that count cycles charge each instruction's cost to a cycle counter register, and `run_until_cycle` stops a CPU at the first instruction boundary at or after a deadline, on the interpreter and the JIT. See [ADR 0010](adr/0010-cycle-counted-execution.md).
 
+Translations are keyed by the generation of their entry page, so code in switched banks stays cached. Machines run a tiered JIT through `raw::Engine`, which interprets blocks until they are hot. See [ADR 0012](adr/0012-tiered-jit-and-generation-keyed-caches.md).
+
 `bifrost-sysops` expresses host services as typed operations that a `HostAdapter` performs: the sandboxed `StdHost`, the deterministic `VirtualHost`, or a `Replay` of a recorded `Journal`. See [ADR 0007](adr/0007-system-operations-and-host-adapters.md).
 
 `bifrost-graphics`, `bifrost-shader` and `bifrost-cache` give machines optional video output, a guest shader IR with a WGSL backend, and artifact caches keyed by everything that determines an artifact. See [ADR 0008](adr/0008-graphics-shaders-and-caching.md).
