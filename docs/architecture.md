@@ -20,6 +20,10 @@ A crate outside Bifröst adds an architecture by implementing `bifrost_ir::Guest
 
 A frontend describes the family's revisions, extensions and quirks with a `bifrost_arch::ArchitectureDescriptor` and resolves the consumer's `CpuConfig` once, when it is constructed. See [ADR 0005](adr/0005-composable-cpu-configuration.md).
 
+## Systems
+
+`bifrost-timing` gives machines a master timebase, accuracy levels, a deterministic event scheduler and a time-ordered interleaver for several processors. `bifrost-bus` maps RAM, ROM and devices into guest memory for the interpreter. See [ADR 0006](adr/0006-timing-and-memory-mapped-buses.md).
+
 The process runner and the ABI bridge intercept syscalls, import thunks and native entries between blocks. See [ADR 0003](adr/0003-blocks-helpers-and-service-exits.md).
 
 See [ADR 0001](adr/0001-public-traits.md) for contract decisions, [ADR 0002](adr/0002-cranelift-block-abi.md) for the JIT frame and memory callback, and [IR v1](ir-spec.md) for the current verifier rules.

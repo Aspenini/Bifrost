@@ -108,6 +108,8 @@ fn allowed(package: &str) -> &'static [&'static str] {
             "bifrost-memory",
         ],
         "bifrost-arch" => &[],
+        "bifrost-timing" => &[],
+        "bifrost-bus" => &["bifrost-core"],
         "bifrost-cli" => &["bifrost-runtime"],
         "bifrost-ffi" => &["bifrost-runtime"],
         "bifrost-example-verify-ir" => &["bifrost-memory", "bifrost-testkit"],

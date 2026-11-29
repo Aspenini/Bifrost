@@ -35,6 +35,8 @@ The raw-code examples print `RAX = 42, RIP = 0x1018` for x86-64 and `X0 = 43, PC
 | `bifrost-abi`, `bifrost-bridge` | Four guest call descriptors, typed native bindings and synchronous callbacks |
 | `bifrost-testkit` | Deterministic IR, x86-64 and ARM64 fixtures |
 | `bifrost-arch` | Architecture descriptors, CPU configurations, resolution and fingerprints |
+| `bifrost-timing` | Accuracy levels, clock domains, deterministic event scheduling and multi-processor interleaving |
+| `bifrost-bus` | Memory-mapped RAM, ROM and device regions with mirroring, wait states and code-page generations |
 
 See the [execution model](docs/execution-model.md), [ABI bridging](docs/abi-bridging.md), and [capability matrix](docs/capability-matrix.md) for scope and feature requirements. The CLI and [C SDK](docs/sdk.md) run the documented [static Linux ELF](docs/linux-elf.md) and [fixed-base Windows PE](docs/windows-pe.md) subsets.
 

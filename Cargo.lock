@@ -37,6 +37,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "bifrost-bus"
+version = "0.1.0"
+dependencies = [
+ "bifrost-core",
+]
+
+[[package]]
 name = "bifrost-cli"
 version = "0.1.0"
 dependencies = [
@@ -314,6 +321,10 @@ dependencies = [
  "bifrost-ir",
  "bifrost-memory",
 ]
+
+[[package]]
+name = "bifrost-timing"
+version = "0.1.0"
 
 [[package]]
 name = "bifrost-vfs"

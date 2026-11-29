@@ -29,6 +29,8 @@ members = [
     "crates/bifrost-runtime",
     "crates/bifrost-ffi",
     "crates/bifrost-testkit",
+    "crates/bifrost-bus",
+    "crates/bifrost-timing",
     "crates/bifrost-arch",
     "apps/bifrost-cli",
     "examples/execute-raw-x86",
@@ -78,6 +80,8 @@ bifrost-os-macos = { path = "crates/bifrost-os-macos", version = "0.1.0", defaul
 bifrost-runtime = { path = "crates/bifrost-runtime", version = "0.1.0", default-features = false }
 bifrost-ffi = { path = "crates/bifrost-ffi", version = "0.1.0", default-features = false }
 bifrost-testkit = { path = "crates/bifrost-testkit", version = "0.1.0", default-features = false }
+bifrost-bus = { path = "crates/bifrost-bus", version = "0.1.0", default-features = false }
+bifrost-timing = { path = "crates/bifrost-timing", version = "0.1.0", default-features = false }
 bifrost-arch = { path = "crates/bifrost-arch", version = "0.1.0", default-features = false }
 
 [workspace.lints.rust]
