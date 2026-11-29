@@ -44,6 +44,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "bifrost-cache"
+version = "0.1.0"
+
+[[package]]
 name = "bifrost-cli"
 version = "0.1.0"
 dependencies = [
@@ -147,6 +151,10 @@ version = "0.1.0"
 dependencies = [
  "bifrost-runtime",
 ]
+
+[[package]]
+name = "bifrost-graphics"
+version = "0.1.0"
 
 [[package]]
 name = "bifrost-host"
@@ -311,6 +319,10 @@ dependencies = [
  "bifrost-os-windows",
  "bifrost-testkit",
 ]
+
+[[package]]
+name = "bifrost-shader"
+version = "0.1.0"
 
 [[package]]
 name = "bifrost-sysops"

@@ -40,6 +40,7 @@ The raw-code examples print `RAX = 42, RIP = 0x1018` for x86-64 and `X0 = 43, PC
 | `bifrost-sysops` | Typed system operations, host facility discovery, sandboxed and virtual hosts, record and replay |
 | `bifrost-graphics` | Framebuffers, pixel formats, validated graphics commands, a software backend, PPM and PNG export |
 | `bifrost-shader` | Typed SSA shader IR, validator, reference evaluator and WGSL backend |
+| `bifrost-cache` | Cache keys with full key material, memory and directory stores, versioned invalidation |
 
 See the [execution model](docs/execution-model.md), [ABI bridging](docs/abi-bridging.md), and [capability matrix](docs/capability-matrix.md) for scope and feature requirements. The CLI and [C SDK](docs/sdk.md) run the documented [static Linux ELF](docs/linux-elf.md) and [fixed-base Windows PE](docs/windows-pe.md) subsets.
 
