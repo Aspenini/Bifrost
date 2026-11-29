@@ -338,27 +338,30 @@ fn report_lift_failure(
     Ok((ExitReason::Fault(fault), 1))
 }
 
-/// Runs blocks until the budget is spent or an exit other than dispatch occurs.
+/// Runs blocks until the budget is spent or an exit other than dispatch occurs, and returns
+/// the exit with the number of guest instructions that retired.
 fn run_blocks(
     isa: GuestIsa,
     thread: &mut GuestThread,
     budget: ExecutionBudget,
     mut run_block: impl FnMut(&mut GuestThread, u64) -> Result<(ExitReason, u64), ExecutionError>,
-) -> Result<ExitReason, ExecutionError> {
+) -> Result<(ExitReason, u64), ExecutionError> {
     check_isa(isa, thread)?;
     if let Some(fault) = thread.pending_fault {
-        return Ok(ExitReason::Fault(fault));
+        return Ok((ExitReason::Fault(fault), 0));
     }
     let mut remaining = budget.instructions;
+    let mut retired = 0u64;
     while remaining != 0 {
         match run_block(thread, remaining)? {
             (ExitReason::Dispatch(_), executed) => {
+                retired = retired.saturating_add(executed);
                 remaining = remaining.saturating_sub(executed.max(1));
             }
-            (reason, _) => return Ok(reason),
+            (reason, executed) => return Ok((reason, retired.saturating_add(executed))),
         }
     }
-    Ok(ExitReason::BudgetExhausted)
+    Ok((ExitReason::BudgetExhausted, retired))
 }
 
 /// Which execution strategies this build can use for `target` on the current host. A
@@ -430,6 +433,7 @@ pub struct RawInterpreter<'a> {
     memory: &'a mut dyn GuestMemory,
     trace: &'a mut dyn TraceSink,
     cache: cache::BlockCache<VerifiedIrFunction>,
+    retired: u64,
 }
 
 #[cfg(feature = "interp")]
@@ -466,6 +470,7 @@ impl<'a> RawInterpreter<'a> {
             memory,
             trace,
             cache: cache::BlockCache::new(DEFAULT_INTERPRETER_CACHE_CAPACITY),
+            retired: 0,
         }
     }
 
@@ -482,6 +487,7 @@ impl<'a> RawInterpreter<'a> {
             memory,
             trace,
             cache: cache::BlockCache::new(DEFAULT_INTERPRETER_CACHE_CAPACITY),
+            retired: 0,
         }
     }
 
@@ -492,6 +498,13 @@ impl<'a> RawInterpreter<'a> {
 
     pub fn cache_stats(&self) -> CacheStats {
         self.cache.stats()
+    }
+
+    /// The guest instructions that [`Executor::run`] has retired since the interpreter was
+    /// created, including those before a service or fault exit. Machines pace emulated time
+    /// by the difference across a run.
+    pub const fn retired_instructions(&self) -> u64 {
+        self.retired
     }
 
     /// Executes one guest instruction.
@@ -583,9 +596,11 @@ impl Executor for RawInterpreter<'_> {
         budget: ExecutionBudget,
     ) -> Result<ExitReason, Self::Error> {
         let isa = self.isa;
-        run_blocks(isa, thread, budget, |thread, limit| {
+        let (exit, retired) = run_blocks(isa, thread, budget, |thread, limit| {
             self.run_block(thread, limit)
-        })
+        })?;
+        self.retired = self.retired.saturating_add(retired);
+        Ok(exit)
     }
 }
 

@@ -33,6 +33,7 @@ pub struct RawJit<'a, M: JitMemoryManager> {
     manager: M,
     cache: BlockCache<PublishedBlock<M::Image>>,
     cache_owner: AddressSpaceId,
+    retired: u64,
 }
 
 impl<'a, M: JitMemoryManager> RawJit<'a, M> {
@@ -74,6 +75,7 @@ impl<'a, M: JitMemoryManager> RawJit<'a, M> {
             manager,
             cache: BlockCache::new(DEFAULT_CACHE_CAPACITY),
             cache_owner,
+            retired: 0,
         })
     }
 
@@ -101,6 +103,12 @@ impl<'a, M: JitMemoryManager> RawJit<'a, M> {
 
     pub fn cache_stats(&self) -> CacheStats {
         self.cache.stats()
+    }
+
+    /// The guest instructions that [`Executor::run`] has retired since the JIT was created,
+    /// including those before a service or fault exit.
+    pub const fn retired_instructions(&self) -> u64 {
+        self.retired
     }
 
     /// Executes one guest instruction.
@@ -222,9 +230,11 @@ impl<M: JitMemoryManager> Executor for RawJit<'_, M> {
         budget: ExecutionBudget,
     ) -> Result<ExitReason, Self::Error> {
         let isa = self.isa;
-        run_blocks(isa, thread, budget, |thread, limit| {
+        let (exit, retired) = run_blocks(isa, thread, budget, |thread, limit| {
             self.run_block(thread, limit)
-        })
+        })?;
+        self.retired = self.retired.saturating_add(retired);
+        Ok(exit)
     }
 }
 

@@ -279,3 +279,35 @@ fn custom_frontend_runs_on_the_jit_with_the_same_results() {
     let budget = ExecutionBudget { instructions: 100 };
     check(|thread| jit.run(thread, budget).unwrap(), &frontend);
 }
+
+#[test]
+fn executors_count_instructions_retired_before_service_exits() {
+    let frontend = Accumulator::new();
+    let budget = ExecutionBudget { instructions: 100 };
+    let mut memory = memory();
+    let mut trace = ();
+    let mut interpreter = RawInterpreter::with_frontend(&frontend, &mut memory, &mut trace);
+    let mut guest = thread(&frontend);
+    interpreter.run(&mut guest, budget).unwrap();
+    // Four instructions retire; the service instruction does not.
+    assert_eq!(interpreter.retired_instructions(), 4);
+    guest.cpu.set_pc(CODE);
+    interpreter
+        .run(&mut guest, ExecutionBudget { instructions: 2 })
+        .unwrap();
+    assert_eq!(interpreter.retired_instructions(), 6);
+    #[cfg(all(
+        feature = "jit-cranelift",
+        any(target_arch = "x86_64", target_arch = "aarch64"),
+        any(target_os = "linux", target_os = "windows")
+    ))]
+    {
+        use bifrost_runtime::raw::{RawJit, SystemJitMemory};
+        let mut memory = self::memory();
+        let mut jit =
+            RawJit::with_frontend(&frontend, &mut memory, &mut trace, SystemJitMemory).unwrap();
+        let mut guest = thread(&frontend);
+        jit.run(&mut guest, budget).unwrap();
+        assert_eq!(jit.retired_instructions(), 4);
+    }
+}
