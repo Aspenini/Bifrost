@@ -20,6 +20,8 @@ A crate outside Bifröst adds an architecture by implementing `bifrost_ir::Guest
 
 A frontend describes the family's revisions, extensions and quirks with a `bifrost_arch::ArchitectureDescriptor` and resolves the consumer's `CpuConfig` once, when it is constructed. See [ADR 0005](adr/0005-composable-cpu-configuration.md).
 
+`bifrost-arch-chip8` is a complete custom frontend built this way. It runs on both backends and leaves display, input and timers to the embedding machine. See [ADR 0009](adr/0009-chip8-frontend.md).
+
 ## Systems
 
 `bifrost-timing` gives machines a master timebase, accuracy levels, a deterministic event scheduler and a time-ordered interleaver for several processors. `bifrost-bus` maps RAM, ROM and devices into guest memory for the interpreter. See [ADR 0006](adr/0006-timing-and-memory-mapped-buses.md).

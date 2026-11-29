@@ -26,6 +26,16 @@ name = "bifrost-arch"
 version = "0.1.0"
 
 [[package]]
+name = "bifrost-arch-chip8"
+version = "0.1.0"
+dependencies = [
+ "bifrost-arch",
+ "bifrost-core",
+ "bifrost-ir",
+ "bifrost-runtime",
+]
+
+[[package]]
 name = "bifrost-bridge"
 version = "0.1.0"
 dependencies = [
