@@ -17,6 +17,23 @@ pub(crate) fn instruction(
     helpers: &dyn StateHelpers,
     locals: &mut Locals,
 ) -> Result<(), EvalError> {
+    if matches!(
+        op,
+        Op::Load { .. }
+            | Op::Store { .. }
+            | Op::LoadPair64 { .. }
+            | Op::LoadPair128 { .. }
+            | Op::StorePair64 { .. }
+            | Op::StorePair128 { .. }
+            | Op::CompareExchange { .. }
+            | Op::AtomicSwap { .. }
+            | Op::AtomicAdd { .. }
+            | Op::AtomicBitUpdate { .. }
+    ) && let bifrost_core::CpuState::Custom(state) = &thread.cpu
+        && let Some(cycles) = state.cycles()
+    {
+        memory.set_time(cycles);
+    }
     let (out, value) = match op {
         Op::RequireFeature(_) => return Ok(()),
         Op::Helper { helper, data } => {

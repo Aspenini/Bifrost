@@ -63,6 +63,12 @@ pub struct CodePage {
 
 /// Writes are all-or-nothing on error. Mutation requires exclusive access.
 pub trait GuestMemory: GuestMemoryRead {
+    /// Called by executors before every guest data access when the guest counts clock
+    /// cycles, with the cycle counter's value at that access. Memories with devices bring
+    /// them up to that cycle first, so register reads and writes take effect at the exact
+    /// time. Instruction fetches are not timed. The default ignores the time.
+    fn set_time(&mut self, _cycles: u64) {}
+
     fn write(&mut self, address: GuestAddress, bytes: &[u8]) -> Result<(), MemoryError>;
 
     /// Checks an entire span for writing without changing guest bytes or page generations.

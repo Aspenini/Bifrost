@@ -250,6 +250,15 @@ impl<Image: ExecutableImage> PublishedBlock<Image> {
         }
         let thread_id = thread.id;
         let mut frame = Frame::new(pc);
+        // Custom registers occupy the general slots by index, the cycle counter included.
+        let cycle_slot = match &thread.cpu {
+            CpuState::Custom(state) => state
+                .layout()
+                .cycle_counter()
+                .map(usize::from)
+                .filter(|&slot| slot < frame.general.len()),
+            _ => None,
+        };
         // Generated code and state helpers reach the CPU state through this pointer while the
         // call runs. A state helper reloads the frame, including the vector pointer, after it
         // returns.
@@ -264,6 +273,7 @@ impl<Image: ExecutableImage> PublishedBlock<Image> {
             cpu,
             helpers,
             failure: None,
+            cycle_slot,
         };
         // SAFETY: Only this crate can construct MachineCode. The unsafe manager contract ensures
         // its executable entry is exactly the generated code and lives for the entire call.
@@ -345,6 +355,8 @@ struct MemoryContext<'a> {
     cpu: *mut CpuState,
     helpers: &'a dyn StateHelpers,
     failure: Option<HelperError>,
+    /// The frame slot of a custom layout's cycle counter, passed to `GuestMemory::set_time`.
+    cycle_slot: Option<usize>,
 }
 
 enum HelperError {
@@ -383,6 +395,10 @@ unsafe extern "C" fn run_helper(
         _ => {}
     }
     let call = catch_unwind(AssertUnwindSafe(|| {
+        if let Some(slot) = context.cycle_slot {
+            // Compiled code stores register writes to the frame as they happen.
+            context.memory.set_time(frame.general[slot]);
+        }
         let value = u128::from(value) | (u128::from(frame.helper_high) << 64);
         context.access(
             GuestAddress(address),

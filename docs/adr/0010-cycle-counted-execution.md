@@ -15,6 +15,8 @@ Executors stopped only at instruction budgets, so a machine could not run a CPU 
   - A reached deadline and a spent budget both return `ExitReason::BudgetExhausted`, and the counter tells them apart. `ExitReason` is not changed, so existing consumers need no update.
   - A frontend without costs, or a layout without a counter, makes the call fail with `ExecutionError::CyclesUnavailable`.
 
+- **Accesses are timed.** Before every guest data access, both executors pass the cycle counter's current value to `GuestMemory::set_time`. The interpreter reads it from thread state, and compiled code from the register frame, where register writes land as they happen. A frontend that charges its cycles as an instruction progresses, rather than all at the end, therefore gives each access the cycle of its own bus cycle. Memories with devices bring them up to that cycle before the access, so register reads see current state and writes take effect at the right time. Instruction fetches are not timed.
+
 ## Alternatives considered
 
 - **A dedicated IR cycle operation with early block exits.** It would change the IR, both backends and the verifier, and it would add a check after every instruction in compiled code.
@@ -22,4 +24,4 @@ Executors stopped only at instruction budgets, so a machine could not run a CPU 
 
 ## Consequences
 
-Machines schedule events with `bifrost-timing` and run each CPU to the next event time. The cost of exactness is single-stepping only within one maximum instruction cost of each deadline. Service instructions are charged by the embedder, which performs them. Bus-accurate timing, where accesses occur at their cycle within an instruction, still needs per-access timing and is not provided.
+Machines schedule events with `bifrost-timing` and run each CPU to the next event time. The cost of exactness is single-stepping only within one maximum instruction cost of each deadline. Service instructions are charged by the embedder, which performs them. Accesses are timed to the cycle that the frontend has charged before each one. Contention between several bus masters is not modelled.
