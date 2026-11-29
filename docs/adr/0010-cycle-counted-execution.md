@@ -14,7 +14,6 @@ Executors stopped only at instruction budgets, so a machine could not run a CPU 
   - A run of `(deadline - now) / max_cost` instructions cannot pass the deadline, so blocks keep their full length until the final stretch, which is single-stepped. The run stops at the first instruction boundary at or after the deadline.
   - A reached deadline and a spent budget both return `ExitReason::BudgetExhausted`, and the counter tells them apart. `ExitReason` is not changed, so existing consumers need no update.
   - A frontend without costs, or a layout without a counter, makes the call fail with `ExecutionError::CyclesUnavailable`.
-
 - **Accesses are timed.** Before every guest data access, both executors pass the cycle counter's current value to `GuestMemory::set_time`. The interpreter reads it from thread state, and compiled code from the register frame, where register writes land as they happen. A frontend that charges its cycles as an instruction progresses, rather than all at the end, therefore gives each access the cycle of its own bus cycle. Memories with devices bring them up to that cycle before the access, so register reads see current state and writes take effect at the right time. Instruction fetches are not timed.
 
 ## Alternatives considered
