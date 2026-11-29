@@ -18,6 +18,7 @@ cargo run --locked -p bifrost-cli -- inspect tests/fixtures/linux/hello.elf
 cargo run --locked -p bifrost-cli -- run tests/fixtures/linux/hello.elf
 cargo run --locked -p bifrost-cli -- run --api portable tests/fixtures/windows/hello.exe
 cargo run --locked -p bifrost-cli --features "bifrost-runtime/guest-x86_64,bifrost-runtime/guest-aarch64,bifrost-runtime/interp,bifrost-runtime/jit-cranelift" -- capabilities
+cargo run --locked -p bifrost-cli -- strategies
 ```
 
 The raw-code examples print `RAX = 42, RIP = 0x1018` for x86-64 and `X0 = 43, PC = 0x1034` for ARM64. Both use the same runtime API, and both support JIT execution on Windows x86-64 and Linux x86-64/ARM64. The verification example prints a hand-authored IR fixture.

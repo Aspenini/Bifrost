@@ -11,7 +11,7 @@ use std::{
     path::Path,
 };
 
-const USAGE: &str = "Usage: bifrost doctor | version [--verbose] | capabilities [--json] | inspect FILE | trace FILE --output FILE | run [--exec auto|interp|jit] [--api auto|portable|native] [--max-steps N] [--mount /guest=HOST] FILE [-- ARGS...]";
+const USAGE: &str = "Usage: bifrost doctor | version [--verbose] | capabilities [--json] | strategies | inspect FILE | trace FILE --output FILE | run [--exec auto|interp|jit] [--api auto|portable|native] [--max-steps N] [--mount /guest=HOST] FILE [-- ARGS...]";
 const MAX_FILE: u64 = 64 * 1024 * 1024;
 type Error = Box<dyn std::error::Error>;
 
@@ -31,6 +31,7 @@ fn command(args: Vec<OsString>) -> Result<u32, Error> {
         [flag] if flag == "--help" || flag == "-h" => println!("{USAGE}"),
         [command] if command == "capabilities" => capabilities(),
         [command] if command == "doctor" => doctor(),
+        [command] if command == "strategies" => strategies(),
         [command] if command == "version" || command == "--version" => version(false),
         [command, flag] if command == "version" && flag == "--verbose" => version(true),
         [command, flag] if command == "capabilities" && flag == "--json" => capabilities_json(),
@@ -99,6 +100,31 @@ fn doctor() {
             .get(id)
             .expect("diagnostic capability");
         println!("{id} {:?}  {}", item.status(), item.detail());
+    }
+}
+
+/// Which execution strategies this build and host provide for each built-in guest, and why
+/// the others are unavailable. Custom architectures report the same through their frontend.
+fn strategies() {
+    use bifrost_runtime::core::{AbiId, ExecutionStrategy, GuestIsa, GuestOs, GuestTarget};
+    for (name, isa) in [("x86-64", GuestIsa::X86_64), ("aarch64", GuestIsa::AArch64)] {
+        let Ok(target) = GuestTarget::new(isa, GuestOs::None, AbiId::Bare, Default::default())
+        else {
+            continue;
+        };
+        let availability = bifrost_runtime::raw::strategy_availability(&target, false);
+        println!("{name}");
+        for strategy in [
+            ExecutionStrategy::Interpreter,
+            ExecutionStrategy::Jit,
+            ExecutionStrategy::Aot,
+            ExecutionStrategy::Native,
+        ] {
+            match availability.check(strategy) {
+                Ok(()) => println!("  {strategy:?}: available"),
+                Err(reason) => println!("  {strategy:?}: unavailable ({reason})"),
+            }
+        }
     }
 }
 

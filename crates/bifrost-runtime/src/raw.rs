@@ -374,7 +374,7 @@ pub fn strategy_availability(target: &GuestTarget, frontend: bool) -> StrategyAv
     } else if cfg!(feature = "interp") {
         availability.unavailable(
             ExecutionStrategy::Interpreter,
-            "the target needs a guest frontend",
+            "this build has no lifter for the target and no frontend was given",
         );
     } else {
         availability.unavailable(
@@ -400,7 +400,10 @@ pub fn strategy_availability(target: &GuestTarget, frontend: bool) -> StrategyAv
     } else if built_in || frontend {
         availability.available(ExecutionStrategy::Jit);
     } else {
-        availability.unavailable(ExecutionStrategy::Jit, "the target needs a guest frontend");
+        availability.unavailable(
+            ExecutionStrategy::Jit,
+            "this build has no lifter for the target and no frontend was given",
+        );
     }
     availability
         .unavailable(
