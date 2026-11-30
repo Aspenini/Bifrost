@@ -16,7 +16,7 @@ Build and run the example from the repository root on Linux or macOS.
 
 ```sh
 cargo build --locked -p bifrost-ffi
-cc -Wall -Wextra -Werror -I crates/bifrost-ffi/include examples/c-embed/main.c \
+cc -Wall -Wextra -Werror -I crates/runtime/bifrost-ffi/include examples/c-embed/main.c \
   -L target/debug -lbifrost_ffi -Wl,-rpath,"$PWD/target/debug" -o target/debug/c-embed
 target/debug/c-embed tests/fixtures/linux/hello.elf
 ```
@@ -25,7 +25,7 @@ Use Clang with the MSVC toolchain on Windows.
 
 ```powershell
 cargo build --locked -p bifrost-ffi
-clang -Wall -Wextra -Werror -I crates/bifrost-ffi/include examples/c-embed/main.c target/debug/bifrost_ffi.dll.lib -o target/debug/c-embed.exe
+clang -Wall -Wextra -Werror -I crates/runtime/bifrost-ffi/include examples/c-embed/main.c target/debug/bifrost_ffi.dll.lib -o target/debug/c-embed.exe
 ./target/debug/c-embed.exe tests/fixtures/linux/hello.elf
 ```
 

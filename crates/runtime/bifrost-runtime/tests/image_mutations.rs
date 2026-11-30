@@ -9,12 +9,12 @@ use bifrost_runtime::process::inspect;
 #[test]
 fn image_inspection_handles_deterministic_mutations_and_truncations() {
     for fixture in [
-        &include_bytes!("../../../tests/fixtures/linux/threads.elf")[..],
-        &include_bytes!("../../../tests/fixtures/linux/pie.elf")[..],
-        &include_bytes!("../../../tests/fixtures/macho/universal.macho")[..],
-        &include_bytes!("../../../tests/fixtures/windows/hello.exe")[..],
-        &include_bytes!("../../../tests/fixtures/macho/entry-x86_64.macho")[..],
-        &include_bytes!("../../../tests/fixtures/macho/entry-arm64.macho")[..],
+        &include_bytes!("../../../../tests/fixtures/linux/threads.elf")[..],
+        &include_bytes!("../../../../tests/fixtures/linux/pie.elf")[..],
+        &include_bytes!("../../../../tests/fixtures/macho/universal.macho")[..],
+        &include_bytes!("../../../../tests/fixtures/windows/hello.exe")[..],
+        &include_bytes!("../../../../tests/fixtures/macho/entry-x86_64.macho")[..],
+        &include_bytes!("../../../../tests/fixtures/macho/entry-arm64.macho")[..],
     ] {
         let accepts = |image: &[u8]| {
             if bifrost_runtime::macho::is_universal(image) {

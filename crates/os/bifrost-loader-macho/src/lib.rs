@@ -227,9 +227,9 @@ fn inspect_segment(bytes: &[u8], command: &[u8]) -> Result<Segment, LoadError> {
 mod tests {
     use super::*;
 
-    const X86: &[u8] = include_bytes!("../../../tests/fixtures/macho/entry-x86_64.macho");
-    const ARM: &[u8] = include_bytes!("../../../tests/fixtures/macho/entry-arm64.macho");
-    const UNIVERSAL: &[u8] = include_bytes!("../../../tests/fixtures/macho/universal.macho");
+    const X86: &[u8] = include_bytes!("../../../../tests/fixtures/macho/entry-x86_64.macho");
+    const ARM: &[u8] = include_bytes!("../../../../tests/fixtures/macho/entry-arm64.macho");
+    const UNIVERSAL: &[u8] = include_bytes!("../../../../tests/fixtures/macho/universal.macho");
 
     #[test]
     fn reads_fat32_and_fat64_with_consistent_slice_metadata() {

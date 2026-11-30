@@ -18,7 +18,7 @@ fn prepared_linux_process_retains_the_thread_and_runs_once() {
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
     let vfs = Vfs::default();
-    let image = include_bytes!("../../../tests/fixtures/linux/hello.elf").to_vec();
+    let image = include_bytes!("../../../../tests/fixtures/linux/hello.elf").to_vec();
     let mut process = RuntimeProfile::default()
         .prepare_linux(
             &image,
@@ -52,7 +52,7 @@ fn unsupported_import_fails_during_preparation() {
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
     let outcome = RuntimeProfile::default().prepare_windows(
-        include_bytes!("../../../tests/fixtures/windows/unsupported.exe"),
+        include_bytes!("../../../../tests/fixtures/windows/unsupported.exe"),
         WindowsIo {
             stdout: &mut stdout,
             stderr: &mut stderr,

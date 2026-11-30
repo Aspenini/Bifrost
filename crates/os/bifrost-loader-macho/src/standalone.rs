@@ -115,7 +115,7 @@ pub fn standalone_image(bytes: &[u8]) -> Result<Image<'_>, LoadError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    const FIXTURE: &[u8] = include_bytes!("../../../tests/fixtures/macho/standalone.macho");
+    const FIXTURE: &[u8] = include_bytes!("../../../../tests/fixtures/macho/standalone.macho");
 
     #[test]
     fn maps_only_fixed_image_segments_and_executable_entry() {

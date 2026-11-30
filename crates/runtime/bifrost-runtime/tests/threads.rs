@@ -6,7 +6,7 @@ use bifrost_runtime::{
     process::{Io, PreparedProcess, RunError, RunOptions, ThreadStatus, Vfs},
 };
 
-const IMAGE: &[u8] = include_bytes!("../../../tests/fixtures/linux/threads.elf");
+const IMAGE: &[u8] = include_bytes!("../../../../tests/fixtures/linux/threads.elf");
 const WORKER: u64 = 128;
 const GROUP_EXIT: u64 = 256;
 const FAULT: u64 = 288;

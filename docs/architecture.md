@@ -4,6 +4,21 @@ Consumers can select the core state, IR, memory, codegen, scheduling, or host tr
 
 `bifrost-core` has no library dependencies. IR, memory, and host contracts depend on core. Codegen consumes verified IR, while the executor contract works with guest thread state. The x86-64 decoder and lifter are independent of the interpreter. The raw SDK composes the frontend and interpreter through additive runtime features. Capability reporting tracks compilation, implementation, host availability and validation independently.
 
+## Repository layout
+
+Crates live under `crates/` in one folder per role. The workspace includes every crate under `crates/*/*`, so a new crate joins it by being placed in its folder.
+
+| Folder | Crates | Role |
+| --- | --- | --- |
+| `core` | `bifrost-core`, `bifrost-ir`, `bifrost-memory`, `bifrost-executor` | Guest state, the IR, guest memory and the executor contract |
+| `guests` | `bifrost-arch`, `bifrost-arch-chip8`, `bifrost-arch-sm83`, the x86-64 and ARM64 decoders and lifters | Guest CPUs: configuration and frontends that lift to IR |
+| `backends` | `bifrost-interpreter`, `bifrost-codegen`, `bifrost-codegen-clif` | Running IR: the interpreter and the Cranelift JIT |
+| `hosts` | `bifrost-host` and its Linux, macOS and Windows adapters | Executable memory and other host services |
+| `os` | `bifrost-os-*`, `bifrost-loader*`, `bifrost-vfs`, `bifrost-sysops`, `bifrost-abi`, `bifrost-bridge` | Guest operating systems, executable loaders and native calls |
+| `systems` | `bifrost-timing`, `bifrost-bus`, `bifrost-graphics`, `bifrost-shader`, `bifrost-cache` | Pieces for emulated machines |
+| `runtime` | `bifrost-runtime`, `bifrost-ffi` | The embedding API and its C interface |
+| `testkit` | `bifrost-testkit` | Shared test fixtures |
+
 ## Raw execution pipeline
 
 1. **Decode.** `bifrost-decoder-x86` wraps iced-x86 for the documented subset. `bifrost-decoder-arm64` decodes A64 words by instruction class: system, SIMD, floating point, integer, memory and branch.

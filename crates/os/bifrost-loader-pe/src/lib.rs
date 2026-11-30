@@ -268,7 +268,7 @@ mod tests {
     use super::*;
     use bifrost_core::GuestMemoryRead;
 
-    const FIXTURE: &[u8] = include_bytes!("../../../tests/fixtures/windows/hello.exe");
+    const FIXTURE: &[u8] = include_bytes!("../../../../tests/fixtures/windows/hello.exe");
 
     #[test]
     fn imports_are_resolved_in_guest_memory() {

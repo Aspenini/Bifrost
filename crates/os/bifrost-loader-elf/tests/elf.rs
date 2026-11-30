@@ -3,8 +3,8 @@ use bifrost_loader::LoadError;
 use bifrost_loader_elf::parse;
 use bifrost_memory::GuestMemoryRead;
 
-const FIXTURE: &[u8] = include_bytes!("../../../tests/fixtures/linux/hello.elf");
-const PIE: &[u8] = include_bytes!("../../../tests/fixtures/linux/pie.elf");
+const FIXTURE: &[u8] = include_bytes!("../../../../tests/fixtures/linux/hello.elf");
+const PIE: &[u8] = include_bytes!("../../../../tests/fixtures/linux/pie.elf");
 
 #[test]
 fn rebases_pie_pointer_before_protecting_relro() {

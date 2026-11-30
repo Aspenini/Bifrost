@@ -33,7 +33,7 @@ TARGETS = {
     for platform in LIBRARIES
 }
 SOURCES = (
-    ("include/bifrost.h", "crates/bifrost-ffi/include/bifrost.h"),
+    ("include/bifrost.h", "crates/runtime/bifrost-ffi/include/bifrost.h"),
     ("example/main.c", "examples/c-embed/main.c"),
     ("example/raw.c", "examples/c-embed/raw.c"),
     ("example/hello.elf", "tests/fixtures/linux/hello.elf"),
