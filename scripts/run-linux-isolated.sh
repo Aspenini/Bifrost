@@ -1,4 +1,6 @@
 #!/bin/sh
+# Run a guest with the interpreter in a separate mount, network, and PID namespace.
+# Requires Bubblewrap and enabled user namespaces. The runner and image are mounted read-only.
 set -eu
 
 if [ "$#" -ne 2 ]; then

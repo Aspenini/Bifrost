@@ -1,7 +1,8 @@
 [workspace]
 resolver = "3"
 members = [
-    "crates/*/*",
+    "cpu/*",
+    "os/*",
     "apps/bifrost-cli",
     "examples/execute-raw-x86",
     "examples/execute-raw-arm64",
@@ -22,43 +23,43 @@ cranelift-codegen = { version = "=0.134.4", default-features = false, features =
 cranelift-frontend = { version = "=0.134.4", default-features = false, features = ["std"] }
 cranelift-native = { version = "=0.134.4", default-features = false, features = ["std"] }
 iced-x86 = { version = "=1.22.0", default-features = false, features = ["std", "decoder"] }
-bifrost-core = { path = "crates/core/bifrost-core", version = "0.1.0", default-features = false }
-bifrost-ir = { path = "crates/core/bifrost-ir", version = "0.1.0", default-features = false }
-bifrost-decoder-x86 = { path = "crates/guests/bifrost-decoder-x86", version = "0.1.0", default-features = false }
-bifrost-lifter-x86 = { path = "crates/guests/bifrost-lifter-x86", version = "0.1.0", default-features = false }
-bifrost-decoder-arm64 = { path = "crates/guests/bifrost-decoder-arm64", version = "0.1.0", default-features = false }
-bifrost-lifter-arm64 = { path = "crates/guests/bifrost-lifter-arm64", version = "0.1.0", default-features = false }
-bifrost-interpreter = { path = "crates/backends/bifrost-interpreter", version = "0.1.0", default-features = false }
-bifrost-codegen = { path = "crates/backends/bifrost-codegen", version = "0.1.0", default-features = false }
-bifrost-codegen-clif = { path = "crates/backends/bifrost-codegen-clif", version = "0.1.0", default-features = false }
-bifrost-executor = { path = "crates/core/bifrost-executor", version = "0.1.0", default-features = false }
-bifrost-memory = { path = "crates/core/bifrost-memory", version = "0.1.0", default-features = false }
-bifrost-abi = { path = "crates/os/bifrost-abi", version = "0.1.0", default-features = false }
-bifrost-bridge = { path = "crates/os/bifrost-bridge", version = "0.1.0", default-features = false }
-bifrost-loader = { path = "crates/os/bifrost-loader", version = "0.1.0", default-features = false }
-bifrost-loader-elf = { path = "crates/os/bifrost-loader-elf", version = "0.1.0", default-features = false }
-bifrost-loader-pe = { path = "crates/os/bifrost-loader-pe", version = "0.1.0", default-features = false }
-bifrost-loader-macho = { path = "crates/os/bifrost-loader-macho", version = "0.1.0", default-features = false }
-bifrost-vfs = { path = "crates/os/bifrost-vfs", version = "0.1.0", default-features = false }
-bifrost-host = { path = "crates/hosts/bifrost-host", version = "0.1.0", default-features = false }
-bifrost-host-windows = { path = "crates/hosts/bifrost-host-windows", version = "0.1.0", default-features = false }
-bifrost-host-linux = { path = "crates/hosts/bifrost-host-linux", version = "0.1.0", default-features = false }
-bifrost-host-macos = { path = "crates/hosts/bifrost-host-macos", version = "0.1.0", default-features = false }
-bifrost-os-linux = { path = "crates/os/bifrost-os-linux", version = "0.1.0", default-features = false }
-bifrost-os-windows = { path = "crates/os/bifrost-os-windows", version = "0.1.0", default-features = false }
-bifrost-os-macos = { path = "crates/os/bifrost-os-macos", version = "0.1.0", default-features = false }
-bifrost-runtime = { path = "crates/runtime/bifrost-runtime", version = "0.1.0", default-features = false }
-bifrost-ffi = { path = "crates/runtime/bifrost-ffi", version = "0.1.0", default-features = false }
-bifrost-testkit = { path = "crates/testkit/bifrost-testkit", version = "0.1.0", default-features = false }
-bifrost-arch-sm83 = { path = "crates/guests/bifrost-arch-sm83", version = "0.1.0", default-features = false }
-bifrost-arch-chip8 = { path = "crates/guests/bifrost-arch-chip8", version = "0.1.0", default-features = false }
-bifrost-cache = { path = "crates/systems/bifrost-cache", version = "0.1.0", default-features = false }
-bifrost-shader = { path = "crates/systems/bifrost-shader", version = "0.1.0", default-features = false }
-bifrost-graphics = { path = "crates/systems/bifrost-graphics", version = "0.1.0", default-features = false }
-bifrost-sysops = { path = "crates/os/bifrost-sysops", version = "0.1.0", default-features = false }
-bifrost-bus = { path = "crates/systems/bifrost-bus", version = "0.1.0", default-features = false }
-bifrost-timing = { path = "crates/systems/bifrost-timing", version = "0.1.0", default-features = false }
-bifrost-arch = { path = "crates/guests/bifrost-arch", version = "0.1.0", default-features = false }
+bifrost-core = { path = "cpu/bifrost-core", version = "0.1.0", default-features = false }
+bifrost-ir = { path = "cpu/bifrost-ir", version = "0.1.0", default-features = false }
+bifrost-decoder-x86 = { path = "cpu/bifrost-decoder-x86", version = "0.1.0", default-features = false }
+bifrost-lifter-x86 = { path = "cpu/bifrost-lifter-x86", version = "0.1.0", default-features = false }
+bifrost-decoder-arm64 = { path = "cpu/bifrost-decoder-arm64", version = "0.1.0", default-features = false }
+bifrost-lifter-arm64 = { path = "cpu/bifrost-lifter-arm64", version = "0.1.0", default-features = false }
+bifrost-interpreter = { path = "cpu/bifrost-interpreter", version = "0.1.0", default-features = false }
+bifrost-codegen = { path = "cpu/bifrost-codegen", version = "0.1.0", default-features = false }
+bifrost-codegen-clif = { path = "cpu/bifrost-codegen-clif", version = "0.1.0", default-features = false }
+bifrost-executor = { path = "cpu/bifrost-executor", version = "0.1.0", default-features = false }
+bifrost-memory = { path = "cpu/bifrost-memory", version = "0.1.0", default-features = false }
+bifrost-abi = { path = "os/bifrost-abi", version = "0.1.0", default-features = false }
+bifrost-bridge = { path = "os/bifrost-bridge", version = "0.1.0", default-features = false }
+bifrost-loader = { path = "os/bifrost-loader", version = "0.1.0", default-features = false }
+bifrost-loader-elf = { path = "os/bifrost-loader-elf", version = "0.1.0", default-features = false }
+bifrost-loader-pe = { path = "os/bifrost-loader-pe", version = "0.1.0", default-features = false }
+bifrost-loader-macho = { path = "os/bifrost-loader-macho", version = "0.1.0", default-features = false }
+bifrost-vfs = { path = "os/bifrost-vfs", version = "0.1.0", default-features = false }
+bifrost-host = { path = "cpu/bifrost-host", version = "0.1.0", default-features = false }
+bifrost-host-windows = { path = "cpu/bifrost-host-windows", version = "0.1.0", default-features = false }
+bifrost-host-linux = { path = "cpu/bifrost-host-linux", version = "0.1.0", default-features = false }
+bifrost-host-macos = { path = "cpu/bifrost-host-macos", version = "0.1.0", default-features = false }
+bifrost-os-linux = { path = "os/bifrost-os-linux", version = "0.1.0", default-features = false }
+bifrost-os-windows = { path = "os/bifrost-os-windows", version = "0.1.0", default-features = false }
+bifrost-os-macos = { path = "os/bifrost-os-macos", version = "0.1.0", default-features = false }
+bifrost-runtime = { path = "os/bifrost-runtime", version = "0.1.0", default-features = false }
+bifrost-ffi = { path = "os/bifrost-ffi", version = "0.1.0", default-features = false }
+bifrost-testkit = { path = "os/bifrost-testkit", version = "0.1.0", default-features = false }
+bifrost-arch-sm83 = { path = "cpu/bifrost-arch-sm83", version = "0.1.0", default-features = false }
+bifrost-arch-chip8 = { path = "cpu/bifrost-arch-chip8", version = "0.1.0", default-features = false }
+bifrost-cache = { path = "cpu/bifrost-cache", version = "0.1.0", default-features = false }
+bifrost-shader = { path = "cpu/bifrost-shader", version = "0.1.0", default-features = false }
+bifrost-graphics = { path = "cpu/bifrost-graphics", version = "0.1.0", default-features = false }
+bifrost-sysops = { path = "os/bifrost-sysops", version = "0.1.0", default-features = false }
+bifrost-bus = { path = "cpu/bifrost-bus", version = "0.1.0", default-features = false }
+bifrost-timing = { path = "cpu/bifrost-timing", version = "0.1.0", default-features = false }
+bifrost-arch = { path = "cpu/bifrost-arch", version = "0.1.0", default-features = false }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

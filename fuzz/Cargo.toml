@@ -10,7 +10,7 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "=0.4.13"
-bifrost-runtime = { path = "../crates/runtime/bifrost-runtime", features = ["guest-x86_64", "guest-aarch64", "interp", "jit-cranelift", "linux-elf", "windows-pe", "macho-inspect"] }
+bifrost-runtime = { path = "../os/bifrost-runtime", features = ["guest-x86_64", "guest-aarch64", "interp", "jit-cranelift", "linux-elf", "windows-pe", "macho-inspect"] }
 
 [[bin]]
 name = "arm64_backends"

@@ -40,4 +40,4 @@ cargo test --locked --target aarch64-unknown-linux-gnu -p bifrost-runtime --all-
 cargo test --locked --target aarch64-unknown-linux-gnu -p bifrost-example-host-function-bridge --all-features
 ```
 
-Scope changes to a crate or a narrow feature. Record cross-crate changes in an ADR, update the dependency allowlist with any new edge, and add a deterministic fixture for every newly claimed guest-visible behavior. Include both accepted and rejected inputs. Checked-in fixture bytes and IR are hand-authored for Bifröst.
+Scope changes to a crate or a narrow feature. Document cross-crate contracts in the Rustdoc for the APIs that implement them and update the dependency allowlist with any new edge. Add a deterministic fixture for every newly claimed guest-visible behavior, covering accepted and rejected inputs. Checked-in fixture bytes and IR are hand-authored for Bifröst.

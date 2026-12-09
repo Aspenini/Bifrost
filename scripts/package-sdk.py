@@ -33,14 +33,26 @@ TARGETS = {
     for platform in LIBRARIES
 }
 SOURCES = (
-    ("include/bifrost.h", "crates/runtime/bifrost-ffi/include/bifrost.h"),
+    ("include/bifrost.h", "os/bifrost-ffi/include/bifrost.h"),
     ("example/main.c", "examples/c-embed/main.c"),
     ("example/raw.c", "examples/c-embed/raw.c"),
     ("example/hello.elf", "tests/fixtures/linux/hello.elf"),
     ("LICENSE-MIT", "LICENSE-MIT"),
     ("LICENSE-APACHE", "LICENSE-APACHE"),
-    ("sdk.md", "docs/sdk.md"),
 )
+SDK_DOC_SOURCE = ROOT / "os/bifrost-ffi/src/lib.rs"
+
+
+def sdk_markdown():
+    """Render the C SDK crate's leading module documentation as Markdown."""
+    lines = ["# Bifröst C SDK", ""]
+    for line in SDK_DOC_SOURCE.read_text(encoding="utf-8").splitlines():
+        if not line.startswith("//!"):
+            break
+        lines.append(line.removeprefix("//!").removeprefix(" "))
+    if len(lines) == 2:
+        raise ValueError(f"missing SDK documentation: {SDK_DOC_SOURCE}")
+    return "\n".join(lines) + "\n"
 
 
 def package(target, build, output):
@@ -54,7 +66,11 @@ def package(target, build, output):
     output.mkdir(parents=True, exist_ok=True)
     destination = output / f"bifrost-{target}.tar.gz"
     with tempfile.TemporaryDirectory(dir=output) as staging:
-        temporary = Path(staging) / destination.name
+        staging = Path(staging)
+        sdk_doc = staging / "sdk.md"
+        sdk_doc.write_text(sdk_markdown(), encoding="utf-8", newline="\n")
+        files.append(("sdk.md", sdk_doc))
+        temporary = staging / destination.name
         with temporary.open("wb") as compressed:
             with gzip.GzipFile(filename="", fileobj=compressed, mode="wb", mtime=0) as stream:
                 with tarfile.open(fileobj=stream, mode="w|") as archive:
@@ -101,7 +117,7 @@ def main():
             print(write_checksums(args.output_dir))
         else:
             print(package(args.target, args.build_dir, args.output_dir))
-    except OSError as error:
+    except (OSError, ValueError) as error:
         parser.exit(1, f"{parser.prog}: {error}\n")
 
 

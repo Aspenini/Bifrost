@@ -2,7 +2,7 @@
 
 **Run Beyond Boundaries**
 
-Bifröst is a library-first Rust framework for userspace binary translation and OS compatibility. The raw-code SDK runs documented [x86-64](docs/x86-64-subset.md) and [ARM64](docs/arm64-subset.md) scalar guest subsets with an interpreter or a Cranelift JIT over caller-owned guest memory.
+Bifröst is a library-first Rust framework for userspace binary translation and OS compatibility. The raw-code SDK runs [x86-64](cpu/bifrost-lifter-x86/src/lib.rs) and [ARM64](cpu/bifrost-lifter-arm64/src/lib.rs) guest instruction subsets with an interpreter or a Cranelift JIT over caller-owned guest memory.
 
 ## Run the fixtures
 
@@ -45,7 +45,15 @@ The raw-code examples print `RAX = 42, RIP = 0x1018` for x86-64 and `X0 = 43, PC
 | `bifrost-arch-chip8` | CHIP-8 and SUPER-CHIP 1.1 guest frontend with configurable quirks and a disassembler |
 | `bifrost-arch-sm83` | Sharp SM83 (Game Boy, Game Boy Color) frontend with documented T-cycle costs and a disassembler |
 
-See the [execution model](docs/execution-model.md), [ABI bridging](docs/abi-bridging.md), and [capability matrix](docs/capability-matrix.md) for scope and feature requirements. The CLI and [C SDK](docs/sdk.md) run the documented [static Linux ELF](docs/linux-elf.md) and [fixed-base Windows PE](docs/windows-pe.md) subsets.
+## API documentation
+
+The [Rust runtime](os/bifrost-runtime/src/lib.rs) documents feature flags and backend selection. The [raw execution API](os/bifrost-runtime/src/raw.rs) covers instruction execution, and the [process API](os/bifrost-runtime/src/process.rs) covers executable images and guest OS services. The [C SDK](os/bifrost-ffi/src/lib.rs) includes setup and linking examples.
+
+```sh
+cargo doc --locked --workspace --all-features --no-deps
+```
+
+For runtime diagnostics, use `bifrost doctor` for available backends, `bifrost version --verbose` for build details, or `bifrost trace tests/fixtures/linux/hello.elf --output hello.jsonl` for guest instruction and fault records in a new file.
 
 ## Verify the workspace
 

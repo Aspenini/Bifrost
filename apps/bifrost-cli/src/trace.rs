@@ -1,3 +1,7 @@
+//! Writes schema 1 JSON Lines to a new file. A start record precedes instruction and fault
+//! records, and an exit or error record ends the trace. Guest output, paths, and arguments
+//! stay out of the trace stream.
+
 use bifrost_runtime::core::{FaultClass, TraceEvent, TraceSink};
 use std::{
     fs::File,
