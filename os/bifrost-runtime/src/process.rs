@@ -18,7 +18,12 @@ use bifrost_core::{
 use bifrost_loader::LoadError;
 pub use bifrost_loader::{Format, Metadata};
 #[cfg(feature = "linux-elf")]
-pub use bifrost_os_linux::{Io, Vfs};
+pub use bifrost_loader_elf::StackAuxv;
+#[cfg(feature = "linux-elf")]
+pub use bifrost_os_linux::{
+    FileAccess, FileProvider, Io, Linux as LinuxServices, OpenFile, OpenOptions, UnknownSyscalls,
+    Vfs,
+};
 #[cfg(feature = "linux-elf")]
 use bifrost_os_linux::{Linux, ThreadSyscall, UnsupportedSyscall};
 #[cfg(feature = "macos-standalone")]
@@ -28,6 +33,9 @@ use bifrost_os_windows::{ApiAction, RETURN_PC, STUB_BASE, Windows};
 #[cfg(feature = "windows-pe")]
 pub use bifrost_os_windows::{ApiPolicy, Io as WindowsIo};
 use std::{collections::VecDeque, fmt};
+
+#[cfg(feature = "linux-elf")]
+mod i386;
 
 const QUANTUM: u64 = 64;
 #[cfg(feature = "linux-elf")]
@@ -51,6 +59,15 @@ impl Default for RunOptions {
     }
 }
 
+/// Arguments, environment, and optional auxiliary data for a Linux guest's initial stack.
+#[cfg(feature = "linux-elf")]
+#[derive(Default)]
+pub struct LinuxStartup<'a> {
+    pub args: &'a [&'a [u8]],
+    pub environment: &'a [&'a [u8]],
+    pub auxv: StackAuxv<'a>,
+}
+
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum RunError {
@@ -58,6 +75,8 @@ pub enum RunError {
     Execution(ExecutionError),
     #[cfg(feature = "linux-elf")]
     Syscall(UnsupportedSyscall),
+    #[cfg(feature = "linux-elf")]
+    Linker(bifrost_loader_elf::i386::LinkError),
     #[cfg(feature = "macos-standalone")]
     Darwin(bifrost_os_macos::UnsupportedSyscall),
     #[cfg(feature = "windows-pe")]
@@ -83,6 +102,8 @@ impl fmt::Display for RunError {
             Self::Execution(error) => error.fmt(f),
             #[cfg(feature = "linux-elf")]
             Self::Syscall(error) => error.fmt(f),
+            #[cfg(feature = "linux-elf")]
+            Self::Linker(error) => error.fmt(f),
             #[cfg(feature = "macos-standalone")]
             Self::Darwin(error) => error.fmt(f),
             #[cfg(feature = "windows-pe")]
@@ -212,7 +233,7 @@ impl RuntimeProfile {
         const STACK_SIZE: u64 = 64 * bifrost_loader::PAGE;
         let image = crate::macho::standalone_image(bytes)?;
         let mode = self
-            .select_execution(bare_target(), options.execution)
+            .select_execution(bare_target(image.metadata.isa), options.execution)
             .map_err(RunError::Mode)?;
         let mut memory = image.map()?;
         let guard = GuestAddress(STACK_TOP - STACK_SIZE - bifrost_loader::PAGE);
@@ -227,14 +248,14 @@ impl RuntimeProfile {
         Ok(PreparedProcess::new(
             image.metadata,
             memory,
-            state,
+            CpuState::X86_64(Box::new(state)),
             Services::Darwin(io),
             mode,
             options.instruction_limit,
         ))
     }
 
-    /// Selects the backend and maps a static Linux image without executing guest code.
+    /// Selects the backend and maps a Linux image without executing guest code.
     #[cfg(feature = "linux-elf")]
     pub fn prepare_linux<'a>(
         &self,
@@ -245,12 +266,59 @@ impl RuntimeProfile {
         vfs: &'a Vfs,
         options: RunOptions,
     ) -> Result<PreparedProcess<'a>, RunError> {
+        self.prepare_linux_with_files(bytes, args, environment, io, vfs, options)
+    }
+
+    /// Prepares a Linux image with an application-supplied guest filesystem.
+    ///
+    /// File handles and their contents come from `files`. Bifröst owns the guest file
+    /// descriptors, positions, and memory accesses. This lets an embedder serve data from
+    /// a separate process or a writable session view.
+    #[cfg(feature = "linux-elf")]
+    pub fn prepare_linux_with_files<'a>(
+        &self,
+        bytes: &[u8],
+        args: &[&[u8]],
+        environment: &[&[u8]],
+        io: Io<'a>,
+        files: &'a dyn FileProvider,
+        options: RunOptions,
+    ) -> Result<PreparedProcess<'a>, RunError> {
+        self.prepare_linux_with_services(
+            bytes,
+            LinuxStartup {
+                args,
+                environment,
+                ..LinuxStartup::default()
+            },
+            Linux::with_files(io, files),
+            options,
+        )
+    }
+
+    /// Prepares a Linux image with an explicitly configured OS service provider.
+    #[cfg(feature = "linux-elf")]
+    pub fn prepare_linux_with_services<'a>(
+        &self,
+        bytes: &[u8],
+        startup: LinuxStartup<'_>,
+        linux: LinuxServices<'a>,
+        options: RunOptions,
+    ) -> Result<PreparedProcess<'a>, RunError> {
         let elf = bifrost_loader_elf::parse(bytes)?;
         let mode = self
-            .select_execution(bare_target(), options.execution)
+            .select_execution(bare_target(elf.image.metadata.isa), options.execution)
             .map_err(RunError::Mode)?;
-        let (memory, state) = elf.start(args, environment)?;
-        let services = Services::Linux(Linux::new(io, vfs));
+        let (memory, state, dynamic) = if elf.is_dynamic_i386() {
+            let (memory, state, dynamic) =
+                i386::Dynamic::prepare(&elf, startup, linux.file_provider())?;
+            (memory, state, Some(Box::new(dynamic)))
+        } else {
+            let (memory, state) =
+                elf.start_process(startup.args, startup.environment, startup.auxv)?;
+            (memory, state, None)
+        };
+        let services = Services::Linux { linux, dynamic };
         Ok(PreparedProcess::new(
             elf.image.metadata,
             memory,
@@ -284,7 +352,7 @@ impl RuntimeProfile {
             })
             .collect::<Result<Vec<_>, _>>()?;
         let mode = self
-            .select_execution(bare_target(), options.execution)
+            .select_execution(bare_target(pe.image.metadata.isa), options.execution)
             .map_err(RunError::Mode)?;
         let services =
             Services::Windows(Windows::new(io, policy, &targets).map_err(RunError::Windows)?);
@@ -299,7 +367,7 @@ impl RuntimeProfile {
         Ok(PreparedProcess::new(
             pe.image.metadata,
             memory,
-            state,
+            CpuState::X86_64(Box::new(state)),
             services,
             mode,
             options.instruction_limit,
@@ -344,11 +412,11 @@ struct ThreadSlot {
 }
 
 impl ThreadSlot {
-    fn new(id: GuestThreadId, state: X86State) -> Self {
+    fn new(id: GuestThreadId, cpu: CpuState) -> Self {
         Self {
             thread: GuestThread {
                 id,
-                cpu: CpuState::X86_64(Box::new(state)),
+                cpu,
                 pending_fault: None,
             },
             status: ThreadStatus::Runnable,
@@ -360,7 +428,7 @@ impl<'a> PreparedProcess<'a> {
     fn new(
         metadata: Metadata,
         memory: bifrost_memory::AddressSpace,
-        state: X86State,
+        state: CpuState,
         services: Services<'a>,
         mode: ExecMode,
         limit: u64,
@@ -395,7 +463,7 @@ impl<'a> PreparedProcess<'a> {
 
     /// Registers an additional Linux guest thread before execution.
     ///
-    /// `entry` must be executable. The thread starts with `argument` in RDI and its own empty
+    /// For Linux x86-64, `entry` must be executable. The thread starts with `argument` in RDI and its own empty
     /// guarded stack. Terminate it through a guest syscall.
     #[cfg(feature = "linux-elf")]
     pub fn add_linux_thread(
@@ -406,9 +474,14 @@ impl<'a> PreparedProcess<'a> {
         if self.started {
             return Err(RunError::AlreadyRun);
         }
-        if !matches!(self.services, Services::Linux(_)) {
+        if !matches!(self.services, Services::Linux { .. }) {
             return Err(RunError::Load(LoadError::Unsupported(
                 "Linux thread enrollment on a non-Linux image",
+            )));
+        }
+        if self.metadata.isa != GuestIsa::X86_64 {
+            return Err(RunError::Load(LoadError::Unsupported(
+                "i386 thread enrollment",
             )));
         }
         let index = self.threads.len();
@@ -431,7 +504,8 @@ impl<'a> PreparedProcess<'a> {
         };
         state.gpr[4] = stack.0;
         state.gpr[7] = argument;
-        self.threads.push(ThreadSlot::new(id, state));
+        self.threads
+            .push(ThreadSlot::new(id, CpuState::X86_64(Box::new(state))));
         Ok(id)
     }
 
@@ -461,7 +535,10 @@ enum Services<'a> {
     #[cfg(feature = "macos-standalone")]
     Darwin(DarwinIo<'a>),
     #[cfg(feature = "linux-elf")]
-    Linux(Linux<'a>),
+    Linux {
+        linux: Linux<'a>,
+        dynamic: Option<Box<i386::Dynamic>>,
+    },
     #[cfg(feature = "windows-pe")]
     Windows(Windows<'a>),
 }
@@ -478,7 +555,7 @@ impl Services<'_> {
                 let CpuState::X86_64(cpu) = &mut thread.cpu else {
                     return Err(RunError::Backend);
                 };
-                if !is_syscall(memory, cpu.rip) {
+                if !matches_opcode(memory, cpu.rip, [0x0f, 0x05]) {
                     return Ok(Action::Step);
                 }
                 Ok(
@@ -489,24 +566,32 @@ impl Services<'_> {
                 )
             }
             #[cfg(feature = "linux-elf")]
-            Self::Linux(linux) => {
-                let CpuState::X86_64(cpu) = &mut thread.cpu else {
-                    return Err(RunError::Backend);
+            Self::Linux { linux, dynamic } => {
+                let pc = thread.cpu.pc();
+                let outcome = match &mut thread.cpu {
+                    CpuState::X86_64(cpu) if matches_opcode(memory, pc, [0x0f, 0x05]) => {
+                        linux.thread_syscall(cpu, thread.id, memory)
+                    }
+                    CpuState::X86_32(cpu) => {
+                        if let Some(dynamic) = dynamic
+                            && dynamic.dispatch(cpu, memory, linux.file_provider())?
+                        {
+                            return Ok(Action::Continue);
+                        }
+                        if cpu.eip == u32::MAX || !matches_opcode(memory, pc, [0xcd, 0x80]) {
+                            return Ok(Action::Step);
+                        }
+                        linux.i386_syscall(cpu, thread.id, memory)
+                    }
+                    CpuState::X86_64(_) => return Ok(Action::Step),
+                    _ => return Err(RunError::Backend),
                 };
-                if !is_syscall(memory, cpu.rip) {
-                    return Ok(Action::Step);
-                }
-                Ok(
-                    match linux
-                        .thread_syscall(cpu, thread.id, memory)
-                        .map_err(RunError::Syscall)?
-                    {
-                        ThreadSyscall::Continue => Action::Continue,
-                        ThreadSyscall::Yield => Action::Yield,
-                        ThreadSyscall::ExitThread(status) => Action::ExitThread(status.into()),
-                        ThreadSyscall::ExitGroup(status) => Action::ExitGroup(status.into()),
-                    },
-                )
+                Ok(match outcome.map_err(RunError::Syscall)? {
+                    ThreadSyscall::Continue => Action::Continue,
+                    ThreadSyscall::Yield => Action::Yield,
+                    ThreadSyscall::ExitThread(status) => Action::ExitThread(status.into()),
+                    ThreadSyscall::ExitGroup(status) => Action::ExitGroup(status.into()),
+                })
             }
             #[cfg(feature = "windows-pe")]
             Self::Windows(windows) => Ok(
@@ -534,19 +619,14 @@ enum Action {
 }
 
 #[cfg(any(feature = "linux-elf", feature = "macos-standalone"))]
-fn is_syscall(memory: &dyn GuestMemory, pc: GuestAddress) -> bool {
+fn matches_opcode(memory: &dyn GuestMemory, pc: GuestAddress, expected: [u8; 2]) -> bool {
     let mut opcode = [0; 2];
-    memory.fetch(pc, &mut opcode).is_ok() && opcode == [0x0f, 0x05]
+    memory.fetch(pc, &mut opcode).is_ok() && opcode == expected
 }
 
-fn bare_target() -> GuestTarget {
-    GuestTarget::new(
-        GuestIsa::X86_64,
-        GuestOs::None,
-        AbiId::Bare,
-        Default::default(),
-    )
-    .expect("bare execution target")
+fn bare_target(isa: GuestIsa) -> GuestTarget {
+    GuestTarget::new(isa, GuestOs::None, AbiId::Bare, Default::default())
+        .expect("bare execution target")
 }
 
 fn execute(
@@ -557,7 +637,7 @@ fn execute(
     mut remaining: u64,
     trace: &mut dyn TraceSink,
 ) -> Result<u32, RunError> {
-    let target = bare_target();
+    let target = bare_target(threads[0].thread.cpu.isa());
     let mut engine = match mode {
         ExecMode::Interpreter => {
             Engine::Interpreter(Box::new(RawInterpreter::new(&target, memory, trace)?))

@@ -1,7 +1,8 @@
 //! Versioned scalar and vector register snapshots for the modeled CPU state.
 
 use super::{
-    ArchitectureId, Arm64State, CpuState, CustomState, GuestAddress, RegisterLayout, X86State,
+    ArchitectureId, Arm64State, CpuState, CustomState, GuestAddress, RegisterLayout, X86_32State,
+    X86State,
 };
 use std::fmt;
 
@@ -11,6 +12,8 @@ const ORIGINAL_VERSION: u8 = 1;
 const ARM64_VERSION: u8 = 2;
 const CUSTOM_VERSION: u8 = 3;
 const CUSTOM_ISA: u8 = 3;
+const X86_32_ISA: u8 = 4;
+const X86_32_BYTES: usize = 10 * 4;
 const X86_BYTES: usize = 16 * 8 + 4 * 8 + 16 * 16 + 4;
 const ARM64_BYTES: usize = 31 * 8 + 2 * 8 + 4 + 8 + 32 * 16 + 2 * 4;
 
@@ -55,11 +58,12 @@ impl CpuState {
     /// The header contains `BFRS`, one version byte, one ISA byte, and two reserved zero
     /// bytes. x86-64 uses version 1 and ISA 1. AArch64 uses version 2 and ISA 2, and the
     /// decoder also accepts the original AArch64 version 1 payload. Custom snapshots use
-    /// version 3 and ISA 3 and include the architecture name and register count. Each format
-    /// has an exact payload length. Save guest memory, provider state, and scheduling state
-    /// separately when checkpointing a whole machine.
+    /// version 3 and ISA 3 and include the architecture name and register count. i386 uses
+    /// version 1 and ISA 4. Each format has an exact payload length. Save guest memory,
+    /// provider state, and scheduling state separately when checkpointing a whole machine.
     pub fn encode_snapshot(&self) -> Vec<u8> {
         let (version, isa, size) = match self {
+            Self::X86_32(_) => (ORIGINAL_VERSION, X86_32_ISA, X86_32_BYTES),
             Self::X86_64(_) => (ORIGINAL_VERSION, 1, X86_BYTES),
             Self::AArch64(_) => (ARM64_VERSION, 2, ARM64_BYTES + 8),
             Self::Custom(state) => (
@@ -72,6 +76,11 @@ impl CpuState {
         bytes.extend_from_slice(MAGIC);
         bytes.extend([version, isa, 0, 0]);
         match self {
+            Self::X86_32(state) => {
+                bytes.extend(state.gpr.iter().flat_map(|value| value.to_le_bytes()));
+                bytes.extend(state.eip.to_le_bytes());
+                bytes.extend(state.eflags.to_le_bytes());
+            }
             Self::X86_64(state) => {
                 bytes.extend(state.gpr.iter().flat_map(|value| value.to_le_bytes()));
                 for value in [state.rip.0, state.rflags, state.fs_base.0, state.gs_base.0] {
@@ -178,6 +187,7 @@ impl CpuState {
             + match isa {
                 1 => X86_BYTES,
                 2 => ARM64_BYTES + if version == ARM64_VERSION { 8 } else { 0 },
+                X86_32_ISA => X86_32_BYTES,
                 _ => return Err(SnapshotError::Isa(isa)),
             };
         if bytes.len() != expected {
@@ -187,7 +197,13 @@ impl CpuState {
             });
         }
         let mut read = RegisterBytes(payload);
-        if isa == 1 {
+        if isa == X86_32_ISA {
+            Ok(Self::X86_32(Box::new(X86_32State {
+                gpr: std::array::from_fn(|_| read.u32()),
+                eip: read.u32(),
+                eflags: read.u32(),
+            })))
+        } else if isa == 1 {
             Ok(Self::X86_64(Box::new(X86State {
                 gpr: std::array::from_fn(|_| read.u64()),
                 rip: GuestAddress(read.u64()),
@@ -254,6 +270,11 @@ mod tests {
 
     #[test]
     fn round_trips_every_modeled_register() {
+        let i386 = CpuState::X86_32(Box::new(X86_32State {
+            gpr: std::array::from_fn(|index| u32::MAX - index as u32),
+            eip: 0x804_9000,
+            eflags: 0x202,
+        }));
         let x86 = CpuState::X86_64(Box::new(X86State {
             gpr: std::array::from_fn(|index| 100 + index as u64),
             rip: GuestAddress(0x1020),
@@ -274,7 +295,7 @@ mod tests {
             fpcr: 0x400000,
             fpsr: 0x11,
         }));
-        for state in [x86, arm] {
+        for state in [i386, x86, arm] {
             let bytes = state.encode_snapshot();
             assert_eq!(CpuState::decode_snapshot(&bytes), Ok(state));
             for prefix in 0..bytes.len() {

@@ -10,6 +10,7 @@ publish = false
 bifrost-core.workspace = true
 bifrost-loader.workspace = true
 bifrost-memory.workspace = true
+goblin = { version = "=0.10.7", default-features = false, features = ["std", "elf32", "elf64", "endian_fd"] }
 
 [lints]
 workspace = true

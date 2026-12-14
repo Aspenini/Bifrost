@@ -73,7 +73,11 @@
 //! # fn main() {}
 //! ```
 
-#[cfg(any(feature = "guest-x86_64", feature = "guest-aarch64"))]
+#[cfg(any(
+    feature = "guest-x86_32",
+    feature = "guest-x86_64",
+    feature = "guest-aarch64"
+))]
 use bifrost_core::FaultClass;
 #[cfg(feature = "interp")]
 use bifrost_core::GuestMemory;
@@ -117,7 +121,7 @@ pub use bifrost_executor::{ExecutionBudget, Executor, ExitReason};
 pub enum ExecutionError {
     IsaMismatch(GuestIsa),
     UnsupportedTarget(GuestTarget),
-    #[cfg(feature = "guest-x86_64")]
+    #[cfg(any(feature = "guest-x86_32", feature = "guest-x86_64"))]
     Lift(bifrost_lifter_x86::LiftError),
     #[cfg(feature = "guest-aarch64")]
     Arm64Lift(bifrost_lifter_arm64::LiftError),
@@ -155,7 +159,7 @@ impl fmt::Display for ExecutionError {
             Self::UnsupportedTarget(target) => {
                 write!(f, "unsupported raw guest profile: {target:?}")
             }
-            #[cfg(feature = "guest-x86_64")]
+            #[cfg(any(feature = "guest-x86_32", feature = "guest-x86_64"))]
             Self::Lift(error) => error.fmt(f),
             #[cfg(feature = "guest-aarch64")]
             Self::Arm64Lift(error) => error.fmt(f),
@@ -189,7 +193,7 @@ impl fmt::Display for ExecutionError {
 impl std::error::Error for ExecutionError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            #[cfg(feature = "guest-x86_64")]
+            #[cfg(any(feature = "guest-x86_32", feature = "guest-x86_64"))]
             Self::Lift(error) => Some(error),
             #[cfg(feature = "guest-aarch64")]
             Self::Arm64Lift(error) => Some(error),
@@ -240,7 +244,7 @@ fn lift(
 fn execution_error(error: FrontendError) -> ExecutionError {
     match error {
         FrontendError::Other(other) => {
-            #[cfg(feature = "guest-x86_64")]
+            #[cfg(any(feature = "guest-x86_32", feature = "guest-x86_64"))]
             let other = match other.downcast::<bifrost_lifter_x86::LiftError>() {
                 Ok(error) => return ExecutionError::Lift(*error),
                 Err(other) => other,
@@ -463,7 +467,7 @@ fn report_lift_failure(
         })
     };
     let failure = match &error {
-        #[cfg(feature = "guest-x86_64")]
+        #[cfg(any(feature = "guest-x86_32", feature = "guest-x86_64"))]
         ExecutionError::Lift(bifrost_lifter_x86::LiftError::Decode(error)) => {
             use bifrost_decoder_x86::DecodeError;
             match error {
@@ -609,7 +613,12 @@ pub fn strategy_availability(target: &GuestTarget, frontend: bool) -> StrategyAv
         any(target_arch = "x86_64", target_arch = "aarch64"),
         any(target_os = "linux", target_os = "windows")
     ));
-    if !cfg!(feature = "jit-cranelift") {
+    if target.isa() == GuestIsa::X86_32 {
+        availability.unavailable(
+            ExecutionStrategy::Jit,
+            "i386 currently requires the interpreter",
+        );
+    } else if !cfg!(feature = "jit-cranelift") {
         availability.unavailable(
             ExecutionStrategy::Jit,
             "built without the jit-cranelift feature",

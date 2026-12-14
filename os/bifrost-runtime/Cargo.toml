@@ -8,11 +8,12 @@ publish = false
 
 [features]
 default = []
-linux-elf = ["loader-elf", "os-linux", "guest-x86_64", "interp"]
+linux-elf = ["loader-elf", "os-linux", "guest-x86_32", "guest-x86_64", "interp"]
 windows-pe = ["loader-pe", "os-windows", "guest-x86_64", "interp"]
 macos-standalone = ["macho-inspect", "dep:bifrost-loader", "dep:bifrost-os-macos", "guest-x86_64", "interp"]
 abi-bridge = ["dep:bifrost-abi", "dep:bifrost-bridge"]
 guest-x86_64 = ["dep:bifrost-decoder-x86", "dep:bifrost-lifter-x86"]
+guest-x86_32 = ["dep:bifrost-decoder-x86", "dep:bifrost-lifter-x86"]
 guest-aarch64 = ["dep:bifrost-decoder-arm64", "dep:bifrost-lifter-arm64"]
 interp = ["dep:bifrost-interpreter", "dep:bifrost-executor"]
 jit-cranelift = ["dep:bifrost-codegen-clif", "dep:bifrost-codegen", "dep:bifrost-executor", "dep:bifrost-host", "dep:bifrost-host-linux", "dep:bifrost-host-windows"]

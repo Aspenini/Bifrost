@@ -1,6 +1,7 @@
 use crate::{AccessKind, FaultClass, GuestAddress, GuestFault, GuestIsa, GuestThreadId};
 use std::fmt;
 use std::num::NonZeroU8;
+use std::ops::Range;
 
 /// Checks the span and alignment of an architectural data access before consulting page mappings.
 pub fn validate_guest_access(
@@ -15,6 +16,9 @@ pub fn validate_guest_access(
     let last = address
         .checked_add(u64::from(width.get() - 1))
         .ok_or((address, FaultClass::AddressOverflow))?;
+    if isa == GuestIsa::X86_32 && last.0 > u64::from(u32::MAX) {
+        return Err((address, FaultClass::AddressOverflow));
+    }
     if isa == GuestIsa::X86_64 && !last.is_canonical_48() {
         return Err((
             GuestAddress(0x0000_8000_0000_0000),
@@ -63,6 +67,11 @@ pub struct CodePage {
 
 /// Writes are all-or-nothing on error. Mutation requires exclusive access.
 pub trait GuestMemory: GuestMemoryRead {
+    /// Returns the page mapping interface when the embedder supports process address spaces.
+    fn mappings(&mut self) -> Option<&mut dyn GuestMappings> {
+        None
+    }
+
     /// Called by executors before every guest data access when the guest counts clock
     /// cycles, with the cycle counter's value at that access. Memories with devices bring
     /// them up to that cycle first, so register reads and writes take effect at the exact
@@ -154,6 +163,29 @@ pub trait GuestMemory: GuestMemoryRead {
         self.write(address, &(previous | mask).to_le_bytes()[..width])?;
         Ok(previous)
     }
+}
+
+/// Page operations used by guest loaders and operating systems.
+pub trait GuestMappings {
+    fn page_size(&self) -> u64;
+
+    /// Maps zero-filled pages in a guest address range without replacing existing pages.
+    /// Both ends of `range` and `len` are page aligned. An error leaves mappings unchanged.
+    fn map_in_range(
+        &mut self,
+        range: Range<u64>,
+        len: u64,
+        protection: Protection,
+    ) -> Result<GuestAddress, MemoryError>;
+
+    fn protect(
+        &mut self,
+        start: GuestAddress,
+        len: u64,
+        protection: Protection,
+    ) -> Result<(), MemoryError>;
+
+    fn unmap(&mut self, start: GuestAddress, len: u64) -> Result<(), MemoryError>;
 }
 
 fn read_atomic_value(

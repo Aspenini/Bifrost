@@ -61,6 +61,12 @@ impl Value {
 
     pub(crate) fn read(cpu: &CpuState, register: Register) -> Self {
         let (ty, bits) = match (cpu, register) {
+            (CpuState::X86_32(state), Register::X86(X86Reg::Gpr(index))) => {
+                (Type::I32, u128::from(state.gpr[usize::from(index)]))
+            }
+            (CpuState::X86_32(state), Register::X86(X86Reg::Rflags)) => {
+                (Type::I32, u128::from(state.eflags))
+            }
             (CpuState::X86_64(state), Register::X86(reg)) => match reg {
                 X86Reg::Gpr(index) => (Type::I64, u128::from(state.gpr[usize::from(index)])),
                 X86Reg::Xmm(index) => (Type::V128, state.xmm[usize::from(index)]),
@@ -97,6 +103,10 @@ impl Value {
     pub(crate) fn write(self, cpu: &mut CpuState, register: Register) {
         let bits = self.bits;
         match (cpu, register) {
+            (CpuState::X86_32(state), Register::X86(X86Reg::Gpr(index))) => {
+                state.gpr[usize::from(index)] = bits as u32;
+            }
+            (CpuState::X86_32(state), Register::X86(X86Reg::Rflags)) => state.eflags = bits as u32,
             (CpuState::X86_64(state), Register::X86(reg)) => match reg {
                 X86Reg::Gpr(index) => state.gpr[usize::from(index)] = bits as u64,
                 X86Reg::Xmm(index) => state.xmm[usize::from(index)] = bits,

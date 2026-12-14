@@ -134,6 +134,9 @@ impl<'a, M: JitMemoryManager, G: GuestMemory> RawJit<'a, M, G> {
         trace: &'a mut dyn TraceSink,
         manager: M,
     ) -> Result<Self, ExecutionError> {
+        if frontend.target().isa() == GuestIsa::X86_32 {
+            return Err(ExecutionError::UnsupportedTarget(frontend.target().clone()));
+        }
         let cache_owner = memory.identity();
         Ok(Self {
             isa: frontend.target().isa(),

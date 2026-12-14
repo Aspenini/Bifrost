@@ -162,6 +162,24 @@ impl fmt::Display for TargetError {
 
 impl std::error::Error for TargetError {}
 
+/// Scalar i386 state in architectural encoding order, with ESP at index 4.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct X86_32State {
+    pub gpr: [u32; 8],
+    pub eip: u32,
+    pub eflags: u32,
+}
+
+impl Default for X86_32State {
+    fn default() -> Self {
+        Self {
+            gpr: [0; 8],
+            eip: 0,
+            eflags: 2,
+        }
+    }
+}
+
 /// Architectural encoding order, with RSP at index 4. Only full-width registers are modeled.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct X86State {
@@ -405,6 +423,7 @@ impl CustomState {
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum CpuState {
+    X86_32(Box<X86_32State>),
     X86_64(Box<X86State>),
     AArch64(Box<Arm64State>),
     Custom(Box<CustomState>),
@@ -413,6 +432,7 @@ pub enum CpuState {
 impl CpuState {
     pub const fn isa(&self) -> GuestIsa {
         match self {
+            Self::X86_32(_) => GuestIsa::X86_32,
             Self::X86_64(_) => GuestIsa::X86_64,
             Self::AArch64(_) => GuestIsa::AArch64,
             Self::Custom(state) => GuestIsa::Custom(state.architecture),
@@ -421,6 +441,7 @@ impl CpuState {
 
     pub const fn pc(&self) -> GuestAddress {
         match self {
+            Self::X86_32(state) => GuestAddress(state.eip as u64),
             Self::X86_64(state) => state.rip,
             Self::AArch64(state) => state.pc,
             Self::Custom(state) => state.pc,
@@ -429,6 +450,7 @@ impl CpuState {
 
     pub fn set_pc(&mut self, pc: GuestAddress) {
         match self {
+            Self::X86_32(state) => state.eip = pc.0 as u32,
             Self::X86_64(state) => state.rip = pc,
             Self::AArch64(state) => state.pc = pc,
             Self::Custom(state) => state.pc = pc,
@@ -438,6 +460,7 @@ impl CpuState {
     /// The stack pointer, or zero for a custom architecture without one.
     pub fn sp(&self) -> GuestAddress {
         match self {
+            Self::X86_32(state) => GuestAddress(state.gpr[4] as u64),
             Self::X86_64(state) => GuestAddress(state.gpr[4]),
             Self::AArch64(state) => state.sp,
             Self::Custom(state) => GuestAddress(

@@ -86,17 +86,17 @@ impl Image<'_> {
         let mut ranges = Vec::new();
         let mut total = 0_u64;
         let mut valid_entry = false;
+        let address_limit = match self.metadata.isa {
+            GuestIsa::X86_32 => u64::from(u32::MAX) + 1,
+            _ => 0x0000_8000_0000_0000,
+        };
         for segment in &self.segments {
             let addr = segment.address.0;
             let end = addr
                 .checked_add(segment.size)
                 .ok_or(LoadError::Invalid("segment range"))?;
             let file = segment.data.len() as u64;
-            if addr < PAGE
-                || end > 0x0000_8000_0000_0000
-                || segment.size == 0
-                || file > segment.size
-            {
+            if addr < PAGE || end > address_limit || segment.size == 0 || file > segment.size {
                 return Err(LoadError::Invalid("segment bounds"));
             }
             let start_page = addr & !(PAGE - 1);

@@ -21,6 +21,7 @@ pub enum Arm64CounterRegister {
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 #[non_exhaustive]
 pub enum GuestIsa {
+    X86_32,
     X86_64,
     AArch64,
     /// An architecture whose frontend and register layout come from outside the built-in set.

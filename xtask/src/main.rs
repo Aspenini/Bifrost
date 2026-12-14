@@ -57,10 +57,11 @@ fn allowed(package: &str) -> &'static [&'static str] {
         "bifrost-codegen" => &["bifrost-core", "bifrost-ir"],
         "bifrost-abi" => &["bifrost-core"],
         "bifrost-loader" => &["bifrost-core", "bifrost-memory"],
-        "bifrost-loader-elf" => &["bifrost-core", "bifrost-loader", "bifrost-memory"],
+        "bifrost-loader-elf" => &["bifrost-core", "bifrost-loader", "bifrost-memory", "goblin"],
         "bifrost-loader-pe" => &["bifrost-core", "bifrost-loader", "bifrost-memory"],
         "bifrost-loader-macho" => &["bifrost-core", "bifrost-loader"],
         "bifrost-os-linux" => &["bifrost-core", "bifrost-vfs", "bifrost-memory"],
+        "bifrost-linux-i386" => &["bifrost-vfs", "goblin", "image", "windows-sys"],
         "bifrost-os-macos" => &["bifrost-core"],
         "bifrost-os-windows" => &["bifrost-abi", "bifrost-core", "bifrost-host-windows"],
         "bifrost-bridge" => &[

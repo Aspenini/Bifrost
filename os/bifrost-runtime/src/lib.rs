@@ -10,9 +10,10 @@
 //!
 //! | Task | Features |
 //! | --- | --- |
+//! | Raw i386 | `guest-x86_32` and `interp` |
 //! | Raw x86-64 or ARM64 | `guest-x86_64` or `guest-aarch64`, plus `interp` or `jit-cranelift` |
 //! | Custom instruction set | `interp` or `jit-cranelift` with a caller-supplied [`ir::GuestFrontend`] |
-//! | Static Linux ELF | `linux-elf` |
+//! | Linux ELF, including the portable i386 linker | `linux-elf` |
 //! | Fixed-base Windows PE | `windows-pe` |
 //! | Mach-O metadata inspection | `macho-inspect` |
 //! | Standalone x86-64 Darwin fixture | `macos-standalone` |
@@ -20,7 +21,7 @@
 //!
 //! The built-in JIT publisher needs a Windows or Linux x86-64 or ARM64 host with executable
 //! mappings enabled. Use an explicit [`core::ExecutionPolicy`] to require a strategy or to
-//! allow a fallback. Image features include the interpreter and the x86-64 frontend.
+//! allow a fallback. Image features include the interpreter and their supported CPU frontends.
 
 use bifrost_core::{
     Capability, CapabilityProvider, CapabilityRegistry, ExecMode, ExecutableMemoryPolicy,
@@ -66,7 +67,8 @@ pub mod raw;
 pub mod x86;
 
 fn guest_compiled(isa: GuestIsa) -> bool {
-    (cfg!(feature = "guest-x86_64") && isa == GuestIsa::X86_64)
+    (cfg!(feature = "guest-x86_32") && isa == GuestIsa::X86_32)
+        || (cfg!(feature = "guest-x86_64") && isa == GuestIsa::X86_64)
         || (cfg!(feature = "guest-aarch64") && isa == GuestIsa::AArch64)
 }
 
@@ -151,7 +153,7 @@ impl Default for RuntimeProfile {
         for (id, detail) in [
             (
                 "cpu-state",
-                "x86-64 and AArch64 state and profile validation",
+                "i386, x86-64 and AArch64 state and profile validation",
             ),
             ("guest-memory", "sparse owned pages and checked access"),
             ("ir-v1", "typed scalar IR and structural verification"),
@@ -205,15 +207,15 @@ impl Default for RuntimeProfile {
                 .expect("unique optional capability");
         }
         for (id, isa) in [
+            ("raw-x86_32", GuestIsa::X86_32),
             ("raw-x86_64", GuestIsa::X86_64),
             ("raw-aarch64", GuestIsa::AArch64),
         ] {
-            let raw = if guest_compiled(isa)
-                && cfg!(any(feature = "interp", feature = "jit-cranelift"))
-            {
+            let has_jit = isa != GuestIsa::X86_32 && cfg!(feature = "jit-cranelift");
+            let raw = if guest_compiled(isa) && (cfg!(feature = "interp") || has_jit) {
                 Capability::implemented(
                     id,
-                    cfg!(feature = "interp") || jit_ready,
+                    cfg!(feature = "interp") || (has_jit && jit_ready),
                     SupportLevel::Partial,
                     "bare scalar guest execution",
                 )
@@ -251,34 +253,47 @@ impl Default for RuntimeProfile {
         capabilities
             .register(bridge)
             .expect("unique bridge capability");
-        for (id, feature, available) in [
+        for (id, feature, available, detail) in [
             (
                 "loader-elf",
                 "enable loader-elf",
                 cfg!(feature = "loader-elf"),
+                "i386 ELF loading and linking, and static x86-64 ELF loading",
             ),
-            ("os-linux", "enable os-linux", cfg!(feature = "os-linux")),
-            ("linux-elf", "enable linux-elf", cfg!(feature = "linux-elf")),
-            ("loader-pe", "enable loader-pe", cfg!(feature = "loader-pe")),
+            (
+                "os-linux",
+                "enable os-linux",
+                cfg!(feature = "os-linux"),
+                "Linux i386 and x86-64 syscall subsets",
+            ),
+            (
+                "linux-elf",
+                "enable linux-elf",
+                cfg!(feature = "linux-elf"),
+                "i386 Linux ELF execution through the interpreter, and static x86-64 ELF execution",
+            ),
+            (
+                "loader-pe",
+                "enable loader-pe",
+                cfg!(feature = "loader-pe"),
+                "fixed-base x86-64 PE loading",
+            ),
             (
                 "os-windows",
                 "enable os-windows",
                 cfg!(feature = "os-windows"),
+                "limited x86-64 Windows APIs",
             ),
             (
                 "windows-pe",
                 "enable windows-pe",
                 cfg!(feature = "windows-pe"),
+                "limited x86-64 executable profile",
             ),
         ] {
             let record = if available {
-                Capability::implemented(
-                    id,
-                    true,
-                    SupportLevel::Partial,
-                    "limited x86-64 executable profile",
-                )
-                .expect("implemented support")
+                Capability::implemented(id, true, SupportLevel::Partial, detail)
+                    .expect("implemented support")
             } else {
                 Capability::planned(id, false, feature)
             };

@@ -107,7 +107,11 @@ fn doctor() {
 /// the others are unavailable. Custom architectures report the same through their frontend.
 fn strategies() {
     use bifrost_runtime::core::{AbiId, ExecutionStrategy, GuestIsa, GuestOs, GuestTarget};
-    for (name, isa) in [("x86-64", GuestIsa::X86_64), ("aarch64", GuestIsa::AArch64)] {
+    for (name, isa) in [
+        ("i386", GuestIsa::X86_32),
+        ("x86-64", GuestIsa::X86_64),
+        ("aarch64", GuestIsa::AArch64),
+    ] {
         let Ok(target) = GuestTarget::new(isa, GuestOs::None, AbiId::Bare, Default::default())
         else {
             continue;

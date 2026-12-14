@@ -210,6 +210,8 @@ impl Register {
 
     fn ty_for(self, isa: GuestIsa) -> Option<Type> {
         match (isa, self) {
+            (GuestIsa::X86_32, Self::X86(X86Reg::Gpr(i))) if i < 8 => Some(Type::I32),
+            (GuestIsa::X86_32, Self::X86(X86Reg::Rflags)) => Some(Type::I32),
             (GuestIsa::X86_64, Self::X86(X86Reg::Gpr(i))) if i < 16 => Some(Type::I64),
             (GuestIsa::X86_64, Self::X86(X86Reg::Xmm(i))) if i < 16 => Some(Type::V128),
             (GuestIsa::X86_64, Self::X86(X86Reg::Rflags)) => Some(Type::I64),

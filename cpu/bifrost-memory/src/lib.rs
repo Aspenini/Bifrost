@@ -1,6 +1,6 @@
 //! Guarded guest byte access and a sparse, owned address space.
 
-use bifrost_core::{AccessKind, CodePage, GuestAddress};
+use bifrost_core::{AccessKind, CodePage, GuestAddress, GuestMappings};
 pub use bifrost_core::{GuestMemory, GuestMemoryRead, MemoryError, Protection};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -653,6 +653,10 @@ impl GuestMemoryRead for AddressSpace {
 }
 
 impl GuestMemory for AddressSpace {
+    fn mappings(&mut self) -> Option<&mut dyn GuestMappings> {
+        Some(self)
+    }
+
     fn check_write(&self, address: GuestAddress, len: usize) -> Result<(), MemoryError> {
         self.validate(address, len, AccessKind::Write)
     }
@@ -660,5 +664,57 @@ impl GuestMemory for AddressSpace {
     fn write(&mut self, address: GuestAddress, bytes: &[u8]) -> Result<(), MemoryError> {
         self.validate(address, bytes.len(), AccessKind::Write)?;
         self.write_mapped(address, bytes)
+    }
+}
+
+impl GuestMappings for AddressSpace {
+    fn page_size(&self) -> u64 {
+        self.page_size as u64
+    }
+
+    fn map_in_range(
+        &mut self,
+        range: std::ops::Range<u64>,
+        len: u64,
+        protection: Protection,
+    ) -> Result<GuestAddress, MemoryError> {
+        let page = self.page_size as u64;
+        if range.start >= range.end
+            || len == 0
+            || !range.start.is_multiple_of(page)
+            || !range.end.is_multiple_of(page)
+            || !len.is_multiple_of(page)
+        {
+            return Err(MemoryError::InvalidRegion {
+                start: GuestAddress(range.start),
+                len,
+            });
+        }
+        let mut start = range.start;
+        for (&address, _) in self.pages.range(range.clone()) {
+            if address - start >= len {
+                break;
+            }
+            start = address + page;
+        }
+        if range.end - start < len {
+            return Err(MemoryError::PageLimit);
+        }
+        let address = GuestAddress(start);
+        self.map(address, len, protection)?;
+        Ok(address)
+    }
+
+    fn protect(
+        &mut self,
+        start: GuestAddress,
+        len: u64,
+        protection: Protection,
+    ) -> Result<(), MemoryError> {
+        Self::protect(self, start, len, protection)
+    }
+
+    fn unmap(&mut self, start: GuestAddress, len: u64) -> Result<(), MemoryError> {
+        Self::unmap(self, start, len)
     }
 }
